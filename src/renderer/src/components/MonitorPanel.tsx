@@ -131,7 +131,7 @@ function SparklineChart({
                     cx={point.x}
                     cy={point.y}
                     r={1.6}
-                    fill={s.stroke}
+                    style={{ fill: s.stroke }}
                   />
                 )
               }
@@ -145,7 +145,7 @@ function SparklineChart({
                   key={segmentIndex}
                   d={d}
                   fill="none"
-                  stroke={s.stroke}
+                  style={{ stroke: s.stroke }}
                   strokeWidth={1.5}
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -492,7 +492,7 @@ export function MonitorPanel({
               </div>
               <SparklineChart
                 series={[
-                  { values: history.map((p) => p.cpuPercent), stroke: '#38bdf8' }
+                  { values: history.map((p) => p.cpuPercent), stroke: 'var(--chart-cpu)' }
                 ]}
                 max={100}
               />
@@ -514,7 +514,7 @@ export function MonitorPanel({
               </div>
               <SparklineChart
                 series={[
-                  { values: history.map((p) => p.memPercent), stroke: '#a78bfa' }
+                  { values: history.map((p) => p.memPercent), stroke: 'var(--chart-mem)' }
                 ]}
                 max={100}
               />
@@ -533,8 +533,8 @@ export function MonitorPanel({
               </div>
               <SparklineChart
                 series={[
-                  { values: history.map((p) => p.netRxBps), stroke: '#38bdf8' },
-                  { values: history.map((p) => p.netTxBps), stroke: '#4ade80' }
+                  { values: history.map((p) => p.netRxBps), stroke: 'var(--chart-net-rx)' },
+                  { values: history.map((p) => p.netTxBps), stroke: 'var(--chart-net-tx)' }
                 ]}
               />
             </div>
@@ -556,8 +556,8 @@ export function MonitorPanel({
               </div>
               <SparklineChart
                 series={[
-                  { values: history.map((p) => p.diskReadBps), stroke: '#f59e0b' },
-                  { values: history.map((p) => p.diskWriteBps), stroke: '#f472b6' }
+                  { values: history.map((p) => p.diskReadBps), stroke: 'var(--chart-disk-read)' },
+                  { values: history.map((p) => p.diskWriteBps), stroke: 'var(--chart-disk-write)' }
                 ]}
               />
             </div>

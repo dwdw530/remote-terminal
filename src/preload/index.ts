@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { IPC, IPC_EVENTS, IPC_SEND } from '@shared/ipc'
+import { normalizeAppearanceSnapshot } from '@shared/appearance'
 import type {
   AiApprovalInput,
   AiAuditEntry,
@@ -7,6 +8,7 @@ import type {
   AiHistorySnapshot,
   AppSettings,
   AppSettingsPatch,
+  AppearanceStateSnapshot,
   AiProviderInput,
   AiProviderRecord,
   AiQuestionInput,
@@ -81,6 +83,20 @@ function subscribe<T>(channel: string, listener: (payload: T) => void): () => vo
   const wrapped = (_event: unknown, payload: T): void => listener(payload)
   ipcRenderer.on(channel, wrapped)
   return () => ipcRenderer.removeListener(channel, wrapped)
+}
+
+/** Reads the small startup snapshot passed via webPreferences.additionalArguments. */
+function readBootstrapAppearance(): AppearanceStateSnapshot {
+  const prefix = '--appearance-bootstrap='
+  const arg = process.argv.find((value) => value.startsWith(prefix))
+  if (!arg) {
+    return normalizeAppearanceSnapshot(null)
+  }
+  try {
+    return normalizeAppearanceSnapshot(JSON.parse(arg.slice(prefix.length)))
+  } catch {
+    return normalizeAppearanceSnapshot(null)
+  }
 }
 
 const api = {
@@ -319,6 +335,13 @@ const api = {
     pickLogDir: (): Promise<Result<string>> => ipcRenderer.invoke(IPC.settingsPickLogDir),
     onChanged: (listener: (settings: AppSettings) => void): (() => void) =>
       subscribe<AppSettings>(IPC_EVENTS.settingsChanged, listener)
+  },
+  appearance: {
+    initial: readBootstrapAppearance(),
+    getState: (): Promise<Result<AppearanceStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.appearanceGetState),
+    onChanged: (listener: (snapshot: AppearanceStateSnapshot) => void): (() => void) =>
+      subscribe<AppearanceStateSnapshot>(IPC_EVENTS.appearanceChanged, listener)
   },
   updateGetState: (): Promise<Result<UpdateStateSnapshot>> => ipcRenderer.invoke(IPC.updateGetState),
   updateCheck: (): Promise<Result<UpdateStateSnapshot>> => ipcRenderer.invoke(IPC.updateCheck),

@@ -1,9 +1,14 @@
-import { app, BrowserWindow, dialog, shell } from 'electron'
+import { app, BrowserWindow, dialog, nativeTheme, shell } from 'electron'
 import { join, resolve } from 'path'
 import { autoUpdater } from 'electron-updater'
 import { registerIpc } from './ipc'
 import { initDatabase, closeDatabase, getDb } from './store/db'
-import { getSettings, settingsEvents, updateSettings } from './store/settings'
+import {
+  getSettings,
+  setSettingsDbProvider,
+  settingsEvents,
+  updateSettings
+} from './store/settings'
 import { tr } from './i18n'
 import { sshPool, configureSshPoolDependencies } from './ssh/pool'
 import { openProxySocket } from './ssh/proxy'
@@ -41,15 +46,19 @@ import {
 } from './ai/runtime'
 import { destroyTray, ensureTray, isQuitting, refreshTrayMenu, setQuitting } from './tray'
 import { applyAppMenu, refreshAppMenu } from './menu'
+import { AppearanceController } from './appearance'
+import { THEME_COLORS } from '@shared/appearanceTheme'
+import { pickAppearanceSettings } from '@shared/appearance'
 import {
   createUpdateController,
   fetchGithubLatestRelease,
   type UpdateController
 } from './updater'
-import type { AppSettings, SessionNetworkContext } from '@shared/types'
+import type { AppSettings, ResolvedTheme, SessionNetworkContext } from '@shared/types'
 
 let updateController: UpdateController | null = null
 let mcpController: McpController | null = null
+let appearanceController: AppearanceController | null = null
 const monitorManager = new MonitorManager({
   pool: sshPool,
   probeCommand: MONITOR_PROBE_COMMAND
@@ -117,6 +126,8 @@ function getSessionNetworkContext(sessionId: string): SessionNetworkContext | nu
 setNetworkContextProvider(getSessionNetworkContext)
 
 function createWindow(): void {
+  const snapshot = appearanceController?.getSnapshot()
+  const backgroundColor = THEME_COLORS[(snapshot?.resolvedTheme ?? 'dark') as ResolvedTheme].bgRoot
   const win = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -124,12 +135,16 @@ function createWindow(): void {
     minHeight: 600,
     title: 'Remote Terminal',
     show: false,
+    backgroundColor,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      backgroundThrottling: false
+      backgroundThrottling: false,
+      additionalArguments: snapshot
+        ? [`--appearance-bootstrap=${JSON.stringify(snapshot)}`]
+        : []
     }
   })
 
@@ -233,6 +248,24 @@ if (!gotLock) {
   app.whenReady().then(() => {
     app.setAppUserModelId('com.remote-terminal.app')
     initDatabase()
+    setSettingsDbProvider(() => getDb())
+    appearanceController = new AppearanceController({
+      nativeTheme: {
+        get themeSource() {
+          return nativeTheme.themeSource
+        },
+        set themeSource(value: string) {
+          nativeTheme.themeSource = value as 'system' | 'light' | 'dark'
+        },
+        get shouldUseDarkColors() {
+          return nativeTheme.shouldUseDarkColors
+        },
+        on: (event, listener) => nativeTheme.on(event, listener),
+        removeListener: (event, listener) => nativeTheme.removeListener(event, listener)
+      },
+      getAppearance: () => pickAppearanceSettings(getSettings())
+    })
+    appearanceController.start()
     setSessionDbProvider(() => getDb())
     setSessionSecretCryptoProvider({
       encrypt: (plain) => encryptSecret(plain),
@@ -328,14 +361,29 @@ if (!gotLock) {
       },
       baseDir: () => join(app.getPath('temp'), 'remote-terminal-rdp')
     })
-    registerIpc(updateController, monitorManager, portForwardManager, mcpController, rdpLauncher)
+    registerIpc(
+      updateController,
+      monitorManager,
+      portForwardManager,
+      mcpController,
+      rdpLauncher,
+      appearanceController
+    )
     applyAppMenu()
     createWindow()
     updateController.start()
     void mcpController.applySettings()
 
+    appearanceController.onChanged((snapshot) => {
+      const color = THEME_COLORS[snapshot.resolvedTheme].bgRoot
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.setBackgroundColor(color)
+      }
+    })
+
     // Keep the tray icon and native menu in sync with settings changes.
     settingsEvents.on('changed', (next: AppSettings) => {
+      appearanceController?.syncFromSettings()
       if (next.closeAction === 'tray') ensureTray()
       refreshTrayMenu()
       refreshAppMenu()
@@ -353,6 +401,7 @@ if (!gotLock) {
 }
 
 app.on('before-quit', () => {
+  appearanceController?.dispose()
   updateController?.dispose()
   void mcpController?.stop()
   setQuitting(true)
@@ -364,6 +413,7 @@ app.on('before-quit', () => {
   sftpConnection.closeAll()
   portForwardManager.stopAll()
   sshPool.disconnectAll()
+  setSettingsDbProvider(null)
   closeDatabase()
 })
 

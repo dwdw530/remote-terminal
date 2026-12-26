@@ -1,8 +1,13 @@
 import { EventEmitter } from 'events'
-import { getDb } from './db'
 import type { AppSettings, AppSettingsPatch } from '@shared/types'
+import {
+  DEFAULT_APPEARANCE_SETTINGS,
+  parseStoredAppearanceSettings,
+  validateAppearancePatch
+} from '../../shared/appearance.ts'
 
 const DEFAULTS: AppSettings = {
+  ...DEFAULT_APPEARANCE_SETTINGS,
   language: 'zh',
   closeAction: 'ask',
   autoCheckUpdates: true,
@@ -16,26 +21,44 @@ const DEFAULTS: AppSettings = {
   mcpPort: 18450
 }
 
+export interface SettingsDb {
+  prepare(sql: string): {
+    run(...params: unknown[]): unknown
+    get(...params: unknown[]): unknown
+  }
+  exec(sql: string): void
+}
+
+let provider: (() => SettingsDb) | null = null
+
+/** Production wiring supplies getDb; tests pass an explicit temp/in-memory database. */
+export function setSettingsDbProvider(next: (() => SettingsDb) | null): void {
+  provider = next
+}
+
+function resolveSettingsDb(): SettingsDb {
+  if (!provider) throw new Error('Database not initialized')
+  return provider()
+}
+
 /** Emits 'changed' with the full AppSettings whenever settings are updated. */
 export const settingsEvents = new EventEmitter()
 
 function readSetting(key: string): string | null {
-  const row = getDb().prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-    | { value: string }
-    | undefined
+  const row = resolveSettingsDb()
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .get(key) as { value: string } | undefined
   return row ? row.value : null
 }
 
-function writeSetting(key: string, value: string): void {
-  getDb()
-    .prepare(
-      'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-    )
-    .run(key, value)
+function writeSetting(db: SettingsDb, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(key, value)
 }
 
-function deleteSetting(key: string): void {
-  getDb().prepare('DELETE FROM settings WHERE key = ?').run(key)
+function deleteSetting(db: SettingsDb, key: string): void {
+  db.prepare('DELETE FROM settings WHERE key = ?').run(key)
 }
 
 export function getSettings(): AppSettings {
@@ -56,6 +79,14 @@ export function getSettings(): AppSettings {
       ? parsedMcpPort
       : 18450
   return {
+    ...parseStoredAppearanceSettings({
+      themeMode: readSetting('themeMode'),
+      uiDensity: readSetting('uiDensity'),
+      uiFontSize: readSetting('uiFontSize'),
+      terminalFontFamily: readSetting('terminalFontFamily'),
+      terminalFontSize: readSetting('terminalFontSize'),
+      terminalLineHeight: readSetting('terminalLineHeight')
+    }),
     language: language === 'en' ? 'en' : 'zh',
     closeAction:
       closeAction === 'tray' || closeAction === 'exit' || closeAction === 'ask' ? closeAction : 'ask',
@@ -71,60 +102,92 @@ export function getSettings(): AppSettings {
   }
 }
 
+type PendingWrite = { key: string; value: string | null }
+
+const SETTINGS_KEYS: readonly (keyof AppSettingsPatch)[] = [
+  'themeMode',
+  'uiDensity',
+  'uiFontSize',
+  'terminalFontFamily',
+  'terminalFontSize',
+  'terminalLineHeight',
+  'language',
+  'closeAction',
+  'autoCheckUpdates',
+  'autoDownloadUpdates',
+  'ignoredUpdateVersion',
+  'terminalLogEnabled',
+  'terminalLogDir',
+  'terminalLogStripAnsi',
+  'aiSaveHistory',
+  'mcpEnabled',
+  'mcpPort'
+]
+
+/** Validates every field first, then writes all of them so no failure leaves a partial update. */
 export function updateSettings(payload: unknown): AppSettings {
   if (!payload || typeof payload !== 'object') throw new Error('无效的设置参数')
   const patch = payload as Record<string, unknown>
+  const appearance = validateAppearancePatch(patch)
+  const writes: PendingWrite[] = []
+
+  for (const [key, value] of Object.entries(appearance)) {
+    writes.push({ key, value: String(value) })
+  }
   if (patch.language !== undefined) {
     if (patch.language !== 'zh' && patch.language !== 'en') throw new Error('无效的语言设置')
-    writeSetting('language', patch.language)
+    writes.push({ key: 'language', value: patch.language })
   }
   if (patch.closeAction !== undefined) {
     if (patch.closeAction !== 'exit' && patch.closeAction !== 'tray' && patch.closeAction !== 'ask') {
       throw new Error('无效的关闭行为设置')
     }
-    writeSetting('closeAction', patch.closeAction)
+    writes.push({ key: 'closeAction', value: patch.closeAction })
   }
   if (patch.autoCheckUpdates !== undefined) {
     if (typeof patch.autoCheckUpdates !== 'boolean') throw new Error('无效的自动检查更新设置')
-    writeSetting('autoCheckUpdates', patch.autoCheckUpdates ? 'true' : 'false')
+    writes.push({ key: 'autoCheckUpdates', value: patch.autoCheckUpdates ? 'true' : 'false' })
   }
   if (patch.autoDownloadUpdates !== undefined) {
     if (typeof patch.autoDownloadUpdates !== 'boolean') throw new Error('无效的自动下载更新设置')
-    writeSetting('autoDownloadUpdates', patch.autoDownloadUpdates ? 'true' : 'false')
+    writes.push({ key: 'autoDownloadUpdates', value: patch.autoDownloadUpdates ? 'true' : 'false' })
   }
   if (patch.ignoredUpdateVersion !== undefined) {
     if (patch.ignoredUpdateVersion === null) {
-      deleteSetting('ignoredUpdateVersion')
+      writes.push({ key: 'ignoredUpdateVersion', value: null })
     } else if (typeof patch.ignoredUpdateVersion === 'string') {
       const version = patch.ignoredUpdateVersion.trim()
       if (!version || version.length > 64) throw new Error('无效的忽略版本设置')
-      writeSetting('ignoredUpdateVersion', version)
+      writes.push({ key: 'ignoredUpdateVersion', value: version })
     } else {
       throw new Error('无效的忽略版本设置')
     }
   }
   if (patch.terminalLogEnabled !== undefined) {
     if (typeof patch.terminalLogEnabled !== 'boolean') throw new Error('无效的终端日志开关设置')
-    writeSetting('terminalLogEnabled', patch.terminalLogEnabled ? 'true' : 'false')
+    writes.push({ key: 'terminalLogEnabled', value: patch.terminalLogEnabled ? 'true' : 'false' })
   }
   if (patch.terminalLogStripAnsi !== undefined) {
     if (typeof patch.terminalLogStripAnsi !== 'boolean') throw new Error('无效的日志 ANSI 剥离设置')
-    writeSetting('terminalLogStripAnsi', patch.terminalLogStripAnsi ? 'true' : 'false')
+    writes.push({
+      key: 'terminalLogStripAnsi',
+      value: patch.terminalLogStripAnsi ? 'true' : 'false'
+    })
   }
   if (patch.terminalLogDir !== undefined) {
     if (typeof patch.terminalLogDir !== 'string') throw new Error('无效的日志目录设置')
     if (patch.terminalLogDir.includes('\0') || patch.terminalLogDir.length > 500) {
       throw new Error('无效的日志目录设置')
     }
-    writeSetting('terminalLogDir', patch.terminalLogDir.trim())
+    writes.push({ key: 'terminalLogDir', value: patch.terminalLogDir.trim() })
   }
   if (patch.aiSaveHistory !== undefined) {
     if (typeof patch.aiSaveHistory !== 'boolean') throw new Error('无效的 AI 对话历史保存设置')
-    writeSetting('aiSaveHistory', patch.aiSaveHistory ? 'true' : 'false')
+    writes.push({ key: 'aiSaveHistory', value: patch.aiSaveHistory ? 'true' : 'false' })
   }
   if (patch.mcpEnabled !== undefined) {
     if (typeof patch.mcpEnabled !== 'boolean') throw new Error('无效的 MCP 服务开关设置')
-    writeSetting('mcpEnabled', patch.mcpEnabled ? 'true' : 'false')
+    writes.push({ key: 'mcpEnabled', value: patch.mcpEnabled ? 'true' : 'false' })
   }
   if (patch.mcpPort !== undefined) {
     if (
@@ -135,23 +198,27 @@ export function updateSettings(payload: unknown): AppSettings {
     ) {
       throw new Error('MCP 监听端口必须在 1024-65535 之间')
     }
-    writeSetting('mcpPort', String(patch.mcpPort))
+    writes.push({ key: 'mcpPort', value: String(patch.mcpPort) })
+  }
+
+  const db = resolveSettingsDb()
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const write of writes) {
+      if (write.value === null) deleteSetting(db, write.key)
+      else writeSetting(db, write.key, write.value)
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // The failed statement may already have rolled back the transaction.
+    }
+    throw error
   }
   const next = getSettings()
-  const patchKeys = Object.keys(patch).filter(
-    (k): k is keyof AppSettingsPatch =>
-      k === 'language' ||
-      k === 'closeAction' ||
-      k === 'autoCheckUpdates' ||
-      k === 'autoDownloadUpdates' ||
-      k === 'ignoredUpdateVersion' ||
-      k === 'terminalLogEnabled' ||
-      k === 'terminalLogDir' ||
-      k === 'terminalLogStripAnsi' ||
-      k === 'aiSaveHistory' ||
-      k === 'mcpEnabled' ||
-      k === 'mcpPort'
-  )
+  const patchKeys = SETTINGS_KEYS.filter((key) => patch[key] !== undefined)
   if (patchKeys.length > 0) settingsEvents.emit('changed', next)
   return next
 }

@@ -381,8 +381,35 @@ export type SftpSaveFileResult =
 
 export type AppLanguage = 'zh' | 'en'
 export type CloseAction = 'ask' | 'exit' | 'tray'
+export type TerminalFontFamily =
+  | 'Cascadia Mono'
+  | 'Consolas'
+  | 'JetBrains Mono'
+  | 'Fira Code'
+  | 'Sarasa Mono SC'
+  | 'Courier New'
 
-export interface AppSettings {
+export type ThemeMode = 'dark' | 'light' | 'system'
+export type UiDensity = 'compact' | 'standard' | 'comfortable'
+export type ResolvedTheme = 'dark' | 'light'
+
+export interface AppearanceSettings {
+  themeMode: ThemeMode
+  uiDensity: UiDensity
+  uiFontSize: number
+  terminalFontFamily: TerminalFontFamily
+  terminalFontSize: number
+  terminalLineHeight: number
+}
+
+/** Read-only appearance snapshot pushed by the main process (the single theme source). */
+export interface AppearanceStateSnapshot {
+  preferences: AppearanceSettings
+  resolvedTheme: ResolvedTheme
+  revision: number
+}
+
+export interface AppSettings extends AppearanceSettings {
   language: AppLanguage
   closeAction: CloseAction
   autoCheckUpdates: boolean

@@ -91,6 +91,7 @@ import {
 } from '../updater'
 import type { MonitorManager } from '../monitor/manager'
 import type { McpController } from '../mcp'
+import type { AppearanceController } from '../appearance'
 import type {
   AiRunEvent,
   AiSendInput,
@@ -485,10 +486,14 @@ export function registerIpc(
   monitorManager: MonitorManager,
   portForwardManager: PortForwardManager,
   mcpController: McpController,
-  rdpLauncher: RdpLauncherService
+  rdpLauncher: RdpLauncherService,
+  appearanceController: AppearanceController
 ): void {
   updater.subscribe((state) => {
     broadcast(IPC_EVENTS.updateState, state)
+  })
+  appearanceController.onChanged((snapshot) => {
+    broadcast(IPC_EVENTS.appearanceChanged, snapshot)
   })
   monitorManager.on('update', (snapshot: MonitorSnapshot) => {
     broadcast(IPC_EVENTS.monitorUpdate, localizeMonitorSnapshot(snapshot))
@@ -941,6 +946,7 @@ export function registerIpc(
     [IPC.mcpRevokeAllGrants]: () => mcpController.revokeAllGrants(),
     [IPC.settingsGet]: () => getSettings(),
     [IPC.settingsSet]: (payload) => updateSettings(payload),
+    [IPC.appearanceGetState]: () => appearanceController.getSnapshot(),
     [IPC.settingsPickLogDir]: async () => {
       const options = {
         title: tr('选择终端日志目录'),

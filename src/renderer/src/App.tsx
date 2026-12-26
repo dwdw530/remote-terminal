@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AppSettings,
+  AppearanceStateSnapshot,
   ConnectionState,
   HostkeyRequest,
   NegotiatedInfo,
@@ -21,7 +22,13 @@ import {
   getRecentSessions,
   groupPathNames
 } from '@shared/sessionOrg'
+import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance'
 import { terminalRegistry, type PaneSnapshot } from './terminal/registry'
+import {
+  acceptAppearanceSnapshot,
+  applyAppearanceToDocument,
+  getAppearanceSnapshot
+} from './appearance'
 import {
   collectPaneIds,
   removeLayoutPane,
@@ -31,6 +38,18 @@ import {
   type SplitDirection,
   type WorkspaceTab
 } from './workspace/layout'
+import {
+  PANEL_WIDTH_DEFAULTS,
+  defaultWidthWithinLimits,
+  nextPanelWidthForKey,
+  panelSideLimits,
+  readPanelWidths,
+  resolvePanelWidths,
+  writePanelWidths,
+  type PanelSide,
+  type PanelSideContext,
+  type PanelWidthPrefs
+} from './workspace/panelWidths'
 import { TerminalPane } from './components/TerminalPane'
 import { SplitLayoutView } from './components/SplitLayoutView'
 import { SessionModal } from './components/SessionModal'
@@ -39,10 +58,12 @@ import { ExecDrawer } from './components/ExecDrawer'
 import { SftpPanel } from './components/SftpPanel'
 import { MonitorPanel } from './components/MonitorPanel'
 import { AgentPanel } from './components/AgentPanel'
+import { PanelResizer } from './components/PanelResizer'
 import { EfficiencyPanel } from './components/EfficiencyPanel'
 import { PortForwardPanel } from './components/PortForwardPanel'
 import { SessionTransferModal } from './components/SessionTransferModal'
 import { McpSettingsSection } from './components/McpSettingsSection'
+import { AppearanceSettingsSection } from './components/AppearanceSettingsSection'
 import {
   resolveDispatchTargets,
   resolveSyncTargets,
@@ -74,7 +95,10 @@ export default function App(): React.JSX.Element {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [encryption, setEncryption] = useState<boolean | null>(null)
   const [appVersion, setAppVersion] = useState('')
+  const [appearance, setAppearance] = useState(getAppearanceSnapshot)
   const [settings, setSettings] = useState<AppSettings>({
+    ...DEFAULT_APPEARANCE_SETTINGS,
+    ...getAppearanceSnapshot().preferences,
     language: 'zh',
     closeAction: 'ask',
     autoCheckUpdates: true,
@@ -88,7 +112,7 @@ export default function App(): React.JSX.Element {
     mcpPort: 18450
   })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'general' | 'mcp'>('general')
+  const [settingsTab, setSettingsTab] = useState<'general' | 'appearance' | 'mcp'>('general')
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
   const [updateState, setUpdateState] = useState<UpdateStateSnapshot | null>(null)
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null)
@@ -123,6 +147,25 @@ export default function App(): React.JSX.Element {
   const [sftpOpen, setSftpOpen] = useState(false)
   const [monitorOpen, setMonitorOpen] = useState(false)
   const [agentOpen, setAgentOpen] = useState(false)
+  const [panelPrefs, setPanelPrefs] = useState<PanelWidthPrefs>(() => readPanelWidths())
+  const panelPrefsRef = useRef(panelPrefs)
+  panelPrefsRef.current = panelPrefs
+  const [panelViewportWidth, setPanelViewportWidth] = useState(() => window.innerWidth)
+  const [panelDisplayed, setPanelDisplayed] = useState<PanelWidthPrefs>(() =>
+    resolvePanelWidths({
+      viewportWidth: window.innerWidth,
+      sidebarOpen: true,
+      agentOpen: false,
+      prefs: panelPrefs
+    })
+  )
+  const panelDisplayedRef = useRef(panelDisplayed)
+  panelDisplayedRef.current = panelDisplayed
+  const sidebarOpenRef = useRef(sidebarOpen)
+  sidebarOpenRef.current = sidebarOpen
+  const agentOpenRef = useRef(agentOpen)
+  agentOpenRef.current = agentOpen
+  const panelPersistTimer = useRef<number | null>(null)
   const [efficiencyOpen, setEfficiencyOpen] = useState(false)
   const [portForwardOpen, setPortForwardOpen] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
@@ -205,6 +248,17 @@ export default function App(): React.JSX.Element {
       setSettings(res.data)
       setLanguage(res.data.language)
     })
+    const applySnapshot = (snapshot: AppearanceStateSnapshot): void => {
+      if (!acceptAppearanceSnapshot(snapshot)) return
+      applyAppearanceToDocument(snapshot)
+      setAppearance(getAppearanceSnapshot())
+    }
+    // Subscribe before reading so a change between the two cannot be missed;
+    // stale responses are dropped by revision inside acceptAppearanceSnapshot.
+    const offAppearance = window.remoteApi.appearance.onChanged(applySnapshot)
+    void window.remoteApi.appearance.getState().then((res) => {
+      if (res.ok) applySnapshot(res.data)
+    })
     void window.remoteApi.updateGetState().then((res) => {
       if (res.ok) setUpdateState(res.data)
     })
@@ -279,12 +333,19 @@ export default function App(): React.JSX.Element {
       offCwd()
       offMenu()
       offSettings()
+      offAppearance()
       offUpdate()
       offPortForward()
       offMcpStatus()
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current)
     }
   }, [refreshSessions, refreshGroups, showNotice, runUpdateCheck])
+
+  // The appearance snapshot is the only writer of theme, density, UI font size
+  // and terminal appearance; settings changes reach it through the main process.
+  useEffect(() => {
+    terminalRegistry.applySnapshot(appearance)
+  }, [appearance])
 
   const sessionMap = useMemo(() => {
     const map = new Map<string, SessionRecord>()
@@ -791,14 +852,147 @@ export default function App(): React.JSX.Element {
     tabs
   ])
 
-  const handleAiDiagnose = useCallback((sessionId: string, selectedText: string | null) => {
-    const selected = (selectedText ?? '').trim()
-    const text = selected
-      ? `${t('请分析以下终端输出内容，定位报错原因并给出排查建议：')}\n\n\`\`\`\n${selected.slice(0, 8000)}\n\`\`\``
-      : t('请读取当前终端最近输出并分析报错与原因')
-    setAgentOpen(true)
-    setDraftPrompt({ id: Date.now(), sessionId, text })
+  const applyPanelsOpen = useCallback(
+    (nextSidebarOpen: boolean, nextAgentOpen: boolean): void => {
+      const nextViewport = window.innerWidth
+      const nextDisplayed = resolvePanelWidths({
+        viewportWidth: nextViewport,
+        sidebarOpen: nextSidebarOpen,
+        agentOpen: nextAgentOpen,
+        prefs: panelPrefsRef.current
+      })
+      panelDisplayedRef.current = nextDisplayed
+      setPanelViewportWidth(nextViewport)
+      setPanelDisplayed(nextDisplayed)
+      setSidebarOpen(nextSidebarOpen)
+      setAgentOpen(nextAgentOpen)
+    },
+    []
+  )
+
+  const queuePanelPrefs = useCallback((next: PanelWidthPrefs, immediate: boolean): void => {
+    panelPrefsRef.current = next
+    setPanelPrefs(next)
+    if (panelPersistTimer.current !== null) {
+      window.clearTimeout(panelPersistTimer.current)
+      panelPersistTimer.current = null
+    }
+    if (immediate) {
+      writePanelWidths(next)
+    } else {
+      // Keyboard nudges arrive rapidly; coalesce their writes.
+      panelPersistTimer.current = window.setTimeout(() => {
+        panelPersistTimer.current = null
+        writePanelWidths(panelPrefsRef.current)
+      }, 250)
+    }
   }, [])
+
+  const panelContextFor = useCallback((side: PanelSide): PanelSideContext => {
+    const displayed = panelDisplayedRef.current
+    const openSidebar = sidebarOpenRef.current
+    const openAgent = agentOpenRef.current
+    return {
+      viewportWidth: window.innerWidth,
+      sidebarOpen: openSidebar,
+      agentOpen: openAgent,
+      otherWidth:
+        side === 'sidebar'
+          ? openAgent
+            ? displayed.agent
+            : 0
+          : openSidebar
+            ? displayed.sidebar
+            : 0
+    }
+  }, [])
+
+  const previewPanelWidth = useCallback((side: PanelSide, width: number): void => {
+    const next = { ...panelDisplayedRef.current, [side]: width }
+    panelDisplayedRef.current = next
+    setPanelDisplayed(next)
+  }, [])
+
+  const commitPanelWidth = useCallback(
+    (side: PanelSide, width: number): void => {
+      const next = { ...panelDisplayedRef.current, [side]: width }
+      panelDisplayedRef.current = next
+      setPanelDisplayed(next)
+      queuePanelPrefs({ ...panelPrefsRef.current, [side]: width }, true)
+    },
+    [queuePanelPrefs]
+  )
+
+  const cancelPanelWidth = useCallback(
+    (side: PanelSide, restoreWidth: number): void => {
+      previewPanelWidth(side, restoreWidth)
+    },
+    [previewPanelWidth]
+  )
+
+  const stepPanelWidth = useCallback(
+    (side: PanelSide, key: 'ArrowLeft' | 'ArrowRight'): void => {
+      const currentWidth = panelDisplayedRef.current[side]
+      const nextWidth = nextPanelWidthForKey(side, currentWidth, key, panelContextFor(side))
+      if (nextWidth === null || nextWidth === currentWidth) return
+      const next = { ...panelDisplayedRef.current, [side]: nextWidth }
+      panelDisplayedRef.current = next
+      setPanelDisplayed(next)
+      queuePanelPrefs({ ...panelPrefsRef.current, [side]: nextWidth }, false)
+    },
+    [panelContextFor, queuePanelPrefs]
+  )
+
+  const resetPanelWidth = useCallback(
+    (side: PanelSide): void => {
+      const target = defaultWidthWithinLimits(side, panelContextFor(side))
+      const next = { ...panelDisplayedRef.current, [side]: target }
+      panelDisplayedRef.current = next
+      setPanelDisplayed(next)
+      queuePanelPrefs({ ...panelPrefsRef.current, [side]: PANEL_WIDTH_DEFAULTS[side] }, true)
+    },
+    [panelContextFor, queuePanelPrefs]
+  )
+
+  useEffect(() => {
+    const handleResize = (): void => {
+      const nextViewport = window.innerWidth
+      const nextDisplayed = resolvePanelWidths({
+        viewportWidth: nextViewport,
+        sidebarOpen: sidebarOpenRef.current,
+        agentOpen: agentOpenRef.current,
+        prefs: panelPrefsRef.current
+      })
+      panelDisplayedRef.current = nextDisplayed
+      setPanelViewportWidth(nextViewport)
+      setPanelDisplayed(nextDisplayed)
+    }
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
+  }, [])
+
+  useEffect(
+    () => () => {
+      if (panelPersistTimer.current !== null) {
+        window.clearTimeout(panelPersistTimer.current)
+        panelPersistTimer.current = null
+        writePanelWidths(panelPrefsRef.current)
+      }
+    },
+    []
+  )
+
+  const handleAiDiagnose = useCallback(
+    (sessionId: string, selectedText: string | null) => {
+      const selected = (selectedText ?? '').trim()
+      const text = selected
+        ? `${t('请分析以下终端输出内容，定位报错原因并给出排查建议：')}\n\n\`\`\`\n${selected.slice(0, 8000)}\n\`\`\``
+        : t('请读取当前终端最近输出并分析报错与原因')
+      applyPanelsOpen(sidebarOpenRef.current, true)
+      setDraftPrompt({ id: Date.now(), sessionId, text })
+    },
+    [applyPanelsOpen]
+  )
 
   const handleDisconnectSession = useCallback(
     async (sessionId: string) => {
@@ -936,14 +1130,17 @@ export default function App(): React.JSX.Element {
   }, [])
 
   const updateSetting = useCallback(
-    async (patch: Partial<AppSettings>) => {
+    async (
+      patch: Partial<AppSettings>
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
       const res = await window.remoteApi.settings.set(patch)
       if (!res.ok) {
         showNotice(res.error, 'error')
-        return
+        return { ok: false, error: res.error }
       }
       setSettings(res.data)
       setLanguage(res.data.language)
+      return { ok: true }
     },
     [showNotice]
   )
@@ -1060,32 +1257,66 @@ export default function App(): React.JSX.Element {
           !settings.autoDownloadUpdates))
   )
 
+  const sidebarResizeLimits = panelSideLimits('sidebar', {
+    viewportWidth: panelViewportWidth,
+    sidebarOpen,
+    agentOpen,
+    otherWidth: agentOpen ? panelDisplayed.agent : 0
+  })
+  const agentResizeLimits = panelSideLimits('agent', {
+    viewportWidth: panelViewportWidth,
+    sidebarOpen,
+    agentOpen,
+    otherWidth: sidebarOpen ? panelDisplayed.sidebar : 0
+  })
+
   return (
-    <div className="workbench">
+    <div
+      className="workbench"
+      style={
+        {
+          '--sidebar-width': `${panelDisplayed.sidebar}px`,
+          '--agent-width': `${panelDisplayed.agent}px`
+        } as React.CSSProperties
+      }
+    >
       {sidebarOpen && (
-        <SessionSidebar
-          sessions={sessions}
-          groups={groups}
-          groupsLoaded={groupsLoaded}
-          states={states}
-          activeSessionId={activePaneMeta?.sessionId ?? null}
-          onOpenSession={(session) => void openSession(session)}
-          onEditSession={openEditSession}
-          onCopySessionConfig={openCopySessionConfig}
-          onCopyHostAddress={(session) => void handleCopyHostAddress(session)}
-          onDeleteSession={(session) => void handleDeleteSession(session)}
-          onToggleFavorite={(session) => void handleToggleFavorite(session)}
-          onDisconnectSession={(session) => void handleDisconnectSession(session.id)}
-          onOpenSplit={handleOpenSessionSplit}
-          onCrossHostAction={handleCrossHostAction}
-          onMoveSession={handleMoveSession}
-          onSaveGroup={handleSaveGroup}
-          onDeleteGroup={handleDeleteGroup}
-          onMoveGroup={handleMoveGroup}
-          onNewSession={(groupId) => openNewSession(groupId)}
-          onOpenTransfer={() => setTransferOpen(true)}
-          onNotice={showNotice}
-        />
+        <>
+          <SessionSidebar
+            sessions={sessions}
+            groups={groups}
+            groupsLoaded={groupsLoaded}
+            states={states}
+            activeSessionId={activePaneMeta?.sessionId ?? null}
+            onOpenSession={(session) => void openSession(session)}
+            onEditSession={openEditSession}
+            onCopySessionConfig={openCopySessionConfig}
+            onCopyHostAddress={(session) => void handleCopyHostAddress(session)}
+            onDeleteSession={(session) => void handleDeleteSession(session)}
+            onToggleFavorite={(session) => void handleToggleFavorite(session)}
+            onDisconnectSession={(session) => void handleDisconnectSession(session.id)}
+            onOpenSplit={handleOpenSessionSplit}
+            onCrossHostAction={handleCrossHostAction}
+            onMoveSession={handleMoveSession}
+            onSaveGroup={handleSaveGroup}
+            onDeleteGroup={handleDeleteGroup}
+            onMoveGroup={handleMoveGroup}
+            onNewSession={(groupId) => openNewSession(groupId)}
+            onOpenTransfer={() => setTransferOpen(true)}
+            onNotice={showNotice}
+          />
+          <PanelResizer
+            side="sidebar"
+            width={panelDisplayed.sidebar}
+            min={sidebarResizeLimits.min}
+            max={sidebarResizeLimits.max}
+            onPreview={(width) => previewPanelWidth('sidebar', width)}
+            onCommit={(width) => commitPanelWidth('sidebar', width)}
+            onCancel={(width) => cancelPanelWidth('sidebar', width)}
+            onStep={(key) => stepPanelWidth('sidebar', key)}
+            onReset={() => resetPanelWidth('sidebar')}
+          />
+        </>
       )}
 
       <div className="workspace-col">
@@ -1094,7 +1325,7 @@ export default function App(): React.JSX.Element {
             type="button"
             className="toolbar-btn"
             title={sidebarOpen ? t('收起会话栏') : t('展开会话栏')}
-            onClick={() => setSidebarOpen((v) => !v)}
+            onClick={() => applyPanelsOpen(!sidebarOpen, agentOpen)}
           >
             {sidebarOpen ? '◧' : '◨'}
           </button>
@@ -1318,7 +1549,7 @@ export default function App(): React.JSX.Element {
               className={`toolbar-btn ${agentOpen ? 'active' : ''}`}
               onClick={() => {
                 setDraftPrompt(null)
-                setAgentOpen((v) => !v)
+                applyPanelsOpen(sidebarOpen, !agentOpen)
               }}
               title={t('AI Agent 运维助手')}
             >
@@ -1741,19 +1972,32 @@ export default function App(): React.JSX.Element {
       </div>
 
       {agentOpen && (
-        <AgentPanel
-          sessions={sessions}
-          states={states}
-          preferredSessionId={activePaneMeta?.sessionId ?? null}
-          activeTerminalId={activePaneSnap?.terminalId ?? null}
-          saveHistoryEnabled={settings.aiSaveHistory}
-          draftPrompt={draftPrompt}
-          onFillTerminal={(code) => {
-            sendToActiveOrSynced(code, false)
-          }}
-          onClose={() => setAgentOpen(false)}
-          onNotice={showNotice}
-        />
+        <>
+          <PanelResizer
+            side="agent"
+            width={panelDisplayed.agent}
+            min={agentResizeLimits.min}
+            max={agentResizeLimits.max}
+            onPreview={(width) => previewPanelWidth('agent', width)}
+            onCommit={(width) => commitPanelWidth('agent', width)}
+            onCancel={(width) => cancelPanelWidth('agent', width)}
+            onStep={(key) => stepPanelWidth('agent', key)}
+            onReset={() => resetPanelWidth('agent')}
+          />
+          <AgentPanel
+            sessions={sessions}
+            states={states}
+            preferredSessionId={activePaneMeta?.sessionId ?? null}
+            activeTerminalId={activePaneSnap?.terminalId ?? null}
+            saveHistoryEnabled={settings.aiSaveHistory}
+            draftPrompt={draftPrompt}
+            onFillTerminal={(code) => {
+              sendToActiveOrSynced(code, false)
+            }}
+            onClose={() => applyPanelsOpen(sidebarOpen, false)}
+            onNotice={showNotice}
+          />
+        </>
       )}
 
       {modalOpen && (
@@ -1793,9 +2037,15 @@ export default function App(): React.JSX.Element {
 
       {settingsOpen && (
         <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}>
-          <div className="modal settings-modal" onMouseDown={(e) => e.stopPropagation()}>
+          <div
+            className="modal settings-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-title"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
-              <h2>{t('设置')}</h2>
+              <h2 id="settings-title">{t('设置')}</h2>
               <button
                 type="button"
                 className="icon-btn"
@@ -1810,13 +2060,23 @@ export default function App(): React.JSX.Element {
                 <button
                   type="button"
                   className={`settings-tab ${settingsTab === 'general' ? 'is-active' : ''}`}
+                  aria-pressed={settingsTab === 'general'}
                   onClick={() => setSettingsTab('general')}
                 >
                   {t('常规')}
                 </button>
                 <button
                   type="button"
+                  className={`settings-tab ${settingsTab === 'appearance' ? 'is-active' : ''}`}
+                  aria-pressed={settingsTab === 'appearance'}
+                  onClick={() => setSettingsTab('appearance')}
+                >
+                  {t('外观')}
+                </button>
+                <button
+                  type="button"
                   className={`settings-tab ${settingsTab === 'mcp' ? 'is-active' : ''}`}
+                  aria-pressed={settingsTab === 'mcp'}
                   onClick={() => setSettingsTab('mcp')}
                 >
                   {t('MCP 服务')}
@@ -2106,6 +2366,12 @@ export default function App(): React.JSX.Element {
                 </div>
               )}
                 </>
+              ) : settingsTab === 'appearance' ? (
+                <AppearanceSettingsSection
+                  settings={settings}
+                  resolvedTheme={appearance.resolvedTheme}
+                  onChange={updateSetting}
+                />
               ) : (
                 <McpSettingsSection
                   status={mcpStatus}

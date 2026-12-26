@@ -2,8 +2,16 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
 import { WebglAddon } from '@xterm/addon-webgl'
-import type { NegotiatedInfo, TerminalDataEvent, TerminalExitEvent } from '@shared/types'
-import { OBSIDIAN_TERMINAL_THEME, TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE } from './theme'
+import type {
+  AppearanceSettings,
+  AppearanceStateSnapshot,
+  NegotiatedInfo,
+  ResolvedTheme,
+  TerminalDataEvent,
+  TerminalExitEvent
+} from '@shared/types'
+import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance'
+import { searchDecorationsFor, TERMINAL_FONT_STACKS, terminalThemeFor } from './theme'
 import { t } from '../i18n'
 
 export type PaneConnectionStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
@@ -34,13 +42,10 @@ interface EarlyQueue {
 }
 
 const WRITE_BATCH_MS = 16
-const SEARCH_DECORATIONS = {
-  matchBackground: 'rgba(230, 180, 80, 0.28)',
-  matchBorder: 'rgba(230, 180, 80, 0.55)',
-  matchOverviewRuler: '#e6b450',
-  activeMatchBackground: 'rgba(56, 189, 248, 0.45)',
-  activeMatchBorder: '#38bdf8',
-  activeMatchColorOverviewRuler: '#38bdf8'
+
+/** Runtime appearance consumed by every terminal: fonts plus resolved theme. */
+export interface TerminalRuntimeAppearance extends AppearanceSettings {
+  resolvedTheme: ResolvedTheme
 }
 
 export class TerminalInstance {
@@ -77,11 +82,24 @@ export class TerminalInstance {
   private listeners = new Set<(snap: PaneSnapshot) => void>()
   private hooks: ShortcutHooks | null = null
   private readonly registry: TerminalRegistry
+  private resolvedTheme: ResolvedTheme
+  private searchQuery: {
+    term: string
+    direction: 'next' | 'prev'
+    opts: Omit<ISearchOptions, 'decorations'>
+  } | null = null
+  private searchMatchPosition: { start: { x: number; y: number }; end: { x: number; y: number } } | null = null
 
-  constructor(registry: TerminalRegistry, paneId: string, sessionId: string) {
+  constructor(
+    registry: TerminalRegistry,
+    paneId: string,
+    sessionId: string,
+    appearance: TerminalRuntimeAppearance
+  ) {
     this.registry = registry
     this.paneId = paneId
     this.sessionId = sessionId
+    this.resolvedTheme = appearance.resolvedTheme
 
     this.hostEl = document.createElement('div')
     this.hostEl.className = 'xterm-host'
@@ -90,13 +108,13 @@ export class TerminalInstance {
       allowProposedApi: true,
       cursorBlink: true,
       cursorStyle: 'bar',
-      fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: TERMINAL_FONT_SIZE,
-      lineHeight: 1.24,
+      fontFamily: TERMINAL_FONT_STACKS[appearance.terminalFontFamily],
+      fontSize: appearance.terminalFontSize,
+      lineHeight: appearance.terminalLineHeight,
       scrollback: 10_000,
       fastScrollSensitivity: 5,
       smoothScrollDuration: 0,
-      theme: OBSIDIAN_TERMINAL_THEME
+      theme: terminalThemeFor(appearance.resolvedTheme)
     })
 
     this.fitAddon = new FitAddon()
@@ -188,6 +206,29 @@ export class TerminalInstance {
 
   setHooks(hooks: ShortcutHooks | null): void {
     this.hooks = hooks
+  }
+
+  applyAppearance(appearance: TerminalRuntimeAppearance): void {
+    if (this.disposed) return
+    const fontFamily = TERMINAL_FONT_STACKS[appearance.terminalFontFamily]
+    const options = this.term.options
+    const fontChanged =
+      options.fontFamily !== fontFamily ||
+      options.fontSize !== appearance.terminalFontSize ||
+      options.lineHeight !== appearance.terminalLineHeight
+    const themeChanged = this.resolvedTheme !== appearance.resolvedTheme
+    if (!fontChanged && !themeChanged) return
+    if (fontChanged) {
+      options.fontFamily = fontFamily
+      options.fontSize = appearance.terminalFontSize
+      options.lineHeight = appearance.terminalLineHeight
+    }
+    if (themeChanged) {
+      this.resolvedTheme = appearance.resolvedTheme
+      options.theme = terminalThemeFor(appearance.resolvedTheme)
+      this.refreshSearchDecorations()
+    }
+    if (fontChanged) this.fit()
   }
 
   mount(container: HTMLElement): void {
@@ -300,18 +341,70 @@ export class TerminalInstance {
       this.clearSearch()
       return false
     }
+    this.searchQuery = { term, direction, opts }
     const fullOpts: ISearchOptions = {
       ...opts,
-      decorations: SEARCH_DECORATIONS
+      decorations: searchDecorationsFor(this.resolvedTheme)
     }
-    return direction === 'next'
-      ? this.searchAddon.findNext(term, fullOpts)
-      : this.searchAddon.findPrevious(term, fullOpts)
+    const found =
+      direction === 'next'
+        ? this.searchAddon.findNext(term, fullOpts)
+        : this.searchAddon.findPrevious(term, fullOpts)
+    this.searchMatchPosition = this.term.getSelectionPosition() ?? null
+    return found
   }
 
   clearSearch(): void {
+    this.searchQuery = null
+    this.searchMatchPosition = null
     this.searchAddon.clearDecorations()
     this.patchSnapshot({ searchResultIndex: -1, searchResultCount: 0 })
+  }
+
+  /**
+   * Re-runs the active query with the new theme's decorations. clearDecorations()
+   * drops the selection, so the current match (or the user's own selection) is
+   * restored immediately; when the selection is the active match, findPrevious
+   * re-finds it at the same position without scrolling.
+   */
+  private refreshSearchDecorations(): void {
+    if (!this.searchQuery) return
+    const { term, opts } = this.searchQuery
+    const selection = this.term.getSelectionPosition() ?? null
+    const rangeLength = (
+      range: { start: { x: number; y: number }; end: { x: number; y: number } } | null
+    ): number =>
+      range
+        ? (range.end.y - range.start.y) * this.term.cols + (range.end.x - range.start.x)
+        : 0
+    const selectionIsMatch =
+      selection !== null &&
+      this.searchMatchPosition !== null &&
+      selection.start.x === this.searchMatchPosition.start.x &&
+      selection.start.y === this.searchMatchPosition.start.y
+    const userSelection = selection && !selectionIsMatch ? selection : null
+    // Keep the current match as the incremental anchor so the active index
+    // survives the decoration refresh; fall back to a user selection if any.
+    const anchor = selectionIsMatch ? selection : (this.searchMatchPosition ?? selection)
+    this.searchAddon.clearDecorations()
+    if (anchor) {
+      this.term.select(anchor.start.x, anchor.start.y, Math.max(1, rangeLength(anchor)))
+    }
+    // The runtime accepts a third { noScroll } argument that the typings omit.
+    const addon = this.searchAddon as SearchAddon & {
+      findPrevious(term: string, options: ISearchOptions, extra: { noScroll: boolean }): boolean
+    }
+    addon.findPrevious(
+      term,
+      { ...opts, decorations: searchDecorationsFor(this.resolvedTheme), incremental: true },
+      { noScroll: true }
+    )
+    if (userSelection) {
+      // The user had selected unrelated text; keep that selection intact.
+      this.term.select(userSelection.start.x, userSelection.start.y, Math.max(1, rangeLength(userSelection)))
+    } else if (this.term.getSelectionPosition()) {
+      this.searchMatchPosition = this.term.getSelectionPosition() ?? null
+    }
   }
 
   /** Called by TerminalRegistry when data arrives for this pane's active channel. */
@@ -429,6 +522,26 @@ class TerminalRegistry {
   private early = new Map<string, EarlyQueue>()
   private initialized = false
   private inputDispatcher: ((sourcePaneId: string, data: string) => void) | null = null
+  private appearance: TerminalRuntimeAppearance = {
+    ...DEFAULT_APPEARANCE_SETTINGS,
+    resolvedTheme: 'dark'
+  }
+
+  applyAppearance(appearance: TerminalRuntimeAppearance): void {
+    const previous = this.appearance
+    this.appearance = appearance
+    if (
+      previous.terminalFontFamily === appearance.terminalFontFamily &&
+      previous.terminalFontSize === appearance.terminalFontSize &&
+      previous.terminalLineHeight === appearance.terminalLineHeight &&
+      previous.resolvedTheme === appearance.resolvedTheme
+    ) return
+    for (const instance of this.byPane.values()) instance.applyAppearance(appearance)
+  }
+
+  applySnapshot(snapshot: AppearanceStateSnapshot): void {
+    this.applyAppearance({ ...snapshot.preferences, resolvedTheme: snapshot.resolvedTheme })
+  }
 
   setInputDispatcher(dispatcher: ((sourcePaneId: string, data: string) => void) | null): void {
     this.inputDispatcher = dispatcher
@@ -489,7 +602,7 @@ class TerminalRegistry {
     this.ensureListeners()
     let instance = this.byPane.get(paneId)
     if (!instance) {
-      instance = new TerminalInstance(this, paneId, sessionId)
+      instance = new TerminalInstance(this, paneId, sessionId, this.appearance)
       this.byPane.set(paneId, instance)
     }
     return instance
