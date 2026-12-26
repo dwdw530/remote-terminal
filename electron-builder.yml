@@ -1,0 +1,52 @@
+appId: com.remote-terminal.app
+productName: Remote Terminal
+copyright: Copyright © 2026 Remote Terminal
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**
+  - package.json
+  - "!**/*.map"
+  - "!**/*.md"
+asarUnpack:
+  - node_modules/ssh2/**
+  - node_modules/cpu-features/**
+  - node_modules/iconv-lite/**
+  - node_modules/safer-buffer/**
+# Keep owner/repo in sync with src/main/updater/index.ts (GITHUB_OWNER / GITHUB_REPO).
+publish:
+  - provider: github
+    owner: dwdw530
+    repo: remote-terminal
+    releaseType: release
+win:
+  icon: build/icon.ico
+  # Code signing is intentionally not configured in the first release.
+  # Without WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD, electron-builder skips signing;
+  # electron-updater v6 verifies updates via the SHA-512 in latest.yml and does
+  # not require publisherName, so no extra schema key is needed here.
+  # When a certificate is purchased later, configure WIN_CSC_LINK,
+  # WIN_CSC_KEY_PASSWORD and publisherName, then enable signature verification.
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: "${productName}-${version}-${arch}-setup.${ext}"
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Remote Terminal
+  deleteAppDataOnUninstall: false
+portable:
+  artifactName: "${productName}-${version}-${arch}-portable.${ext}"
+npmRebuild: false
+# NOTE: local electronDist is intentionally not hard-coded here. scripts/build-exe.ps1
+# detects a locally installed pnpm electron dist and passes -c.electronDist=...,
+# while CI (windows-latest) works without it.

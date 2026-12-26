@@ -1,0 +1,5 @@
+allowBuilds:
+  ssh2: true
+  cpu-features: true
+  electron: true
+  electron-winstaller: true

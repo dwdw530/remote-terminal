@@ -1,0 +1,535 @@
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
+import { WebglAddon } from '@xterm/addon-webgl'
+import type { NegotiatedInfo, TerminalDataEvent, TerminalExitEvent } from '@shared/types'
+import { OBSIDIAN_TERMINAL_THEME, TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE } from './theme'
+import { t } from '../i18n'
+
+export type PaneConnectionStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
+export type RendererKind = 'webgl' | 'dom'
+
+export interface PaneSnapshot {
+  status: PaneConnectionStatus
+  message: string
+  renderer: RendererKind
+  cols: number
+  rows: number
+  terminalId: string | null
+  negotiated?: NegotiatedInfo
+  searchResultIndex: number
+  searchResultCount: number
+}
+
+export interface ShortcutHooks {
+  onToggleSearch: () => void
+  onSplitHorizontal: () => void
+  onSplitVertical: () => void
+  onAiDiagnose: () => void
+}
+
+interface EarlyQueue {
+  chunks: TerminalDataEvent[]
+  exit?: TerminalExitEvent
+}
+
+const WRITE_BATCH_MS = 16
+const SEARCH_DECORATIONS = {
+  matchBackground: 'rgba(230, 180, 80, 0.28)',
+  matchBorder: 'rgba(230, 180, 80, 0.55)',
+  matchOverviewRuler: '#e6b450',
+  activeMatchBackground: 'rgba(56, 189, 248, 0.45)',
+  activeMatchBorder: '#38bdf8',
+  activeMatchColorOverviewRuler: '#38bdf8'
+}
+
+export class TerminalInstance {
+  readonly paneId: string
+  readonly sessionId: string
+  readonly hostEl: HTMLDivElement
+  readonly term: Terminal
+
+  private readonly fitAddon: FitAddon
+  private readonly searchAddon: SearchAddon
+  private webglAddon: WebglAddon | null = null
+  private opened = false
+  private disposed = false
+
+  private terminalId: string | null = null
+  private lastSentCols = 0
+  private lastSentRows = 0
+  private pendingChunks: string[] = []
+  private pendingBytes = 0
+  private flushTimer: number | null = null
+  private connecting = false
+
+  private snapshot: PaneSnapshot = {
+    status: 'idle',
+    message: '',
+    renderer: 'dom',
+    cols: 80,
+    rows: 24,
+    terminalId: null,
+    searchResultIndex: -1,
+    searchResultCount: 0
+  }
+
+  private listeners = new Set<(snap: PaneSnapshot) => void>()
+  private hooks: ShortcutHooks | null = null
+  private readonly registry: TerminalRegistry
+
+  constructor(registry: TerminalRegistry, paneId: string, sessionId: string) {
+    this.registry = registry
+    this.paneId = paneId
+    this.sessionId = sessionId
+
+    this.hostEl = document.createElement('div')
+    this.hostEl.className = 'xterm-host'
+
+    this.term = new Terminal({
+      allowProposedApi: true,
+      cursorBlink: true,
+      cursorStyle: 'bar',
+      fontFamily: TERMINAL_FONT_FAMILY,
+      fontSize: TERMINAL_FONT_SIZE,
+      lineHeight: 1.24,
+      scrollback: 10_000,
+      fastScrollSensitivity: 5,
+      smoothScrollDuration: 0,
+      theme: OBSIDIAN_TERMINAL_THEME
+    })
+
+    this.fitAddon = new FitAddon()
+    this.searchAddon = new SearchAddon({ highlightLimit: 1000 })
+    this.term.loadAddon(this.fitAddon)
+    this.term.loadAddon(this.searchAddon)
+
+    this.searchAddon.onDidChangeResults((ev) => {
+      this.patchSnapshot({
+        searchResultIndex: ev.resultIndex,
+        searchResultCount: ev.resultCount
+      })
+    })
+
+    this.term.onData((data) => {
+      if (!this.terminalId || this.snapshot.status !== 'connected') return
+      this.registry.dispatchInput(this.paneId, data)
+    })
+
+    this.term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== 'keydown') return true
+      const mod = ev.ctrlKey && !ev.altKey && !ev.metaKey
+
+      // Ctrl+Shift+C: always copy current selection.
+      if (mod && ev.shiftKey && ev.code === 'KeyC') {
+        const text = this.term.getSelection()
+        if (text) void navigator.clipboard.writeText(text)
+        return false
+      }
+
+      // Ctrl+C with active selection copies without sending SIGINT; no selection passes \x03 through.
+      if (mod && !ev.shiftKey && ev.code === 'KeyC' && this.term.hasSelection()) {
+        const text = this.term.getSelection()
+        if (text) void navigator.clipboard.writeText(text)
+        this.term.clearSelection()
+        return false
+      }
+
+      // Ctrl+Shift+V or Ctrl+V: paste from clipboard using xterm bracketed paste support.
+      if (mod && ev.code === 'KeyV') {
+        void this.pasteFromClipboard()
+        return false
+      }
+
+      // Ctrl+Shift+F: open/focus terminal search.
+      if (mod && ev.shiftKey && ev.code === 'KeyF') {
+        this.hooks?.onToggleSearch()
+        return false
+      }
+
+      // Ctrl+Shift+D / Ctrl+Shift+E: split horizontal / vertical.
+      if (mod && ev.shiftKey && ev.code === 'KeyD') {
+        this.hooks?.onSplitHorizontal()
+        return false
+      }
+      if (mod && ev.shiftKey && ev.code === 'KeyE') {
+        this.hooks?.onSplitVertical()
+        return false
+      }
+
+      // Ctrl+Shift+A: AI diagnose current selection (or default prompt).
+      if (mod && ev.shiftKey && ev.code === 'KeyA') {
+        this.hooks?.onAiDiagnose()
+        return false
+      }
+
+      return true
+    })
+  }
+
+  getSnapshot(): PaneSnapshot {
+    return this.snapshot
+  }
+
+  /** Sends raw input to this pane's SSH terminal channel (used by sync dispatch). */
+  sendRaw(data: string): boolean {
+    if (this.disposed || !this.terminalId || this.snapshot.status !== 'connected') return false
+    window.remoteApi.terminal.write({ terminalId: this.terminalId, data })
+    return true
+  }
+
+  subscribe(listener: (snap: PaneSnapshot) => void): () => void {
+    this.listeners.add(listener)
+    listener(this.snapshot)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  setHooks(hooks: ShortcutHooks | null): void {
+    this.hooks = hooks
+  }
+
+  mount(container: HTMLElement): void {
+    if (this.disposed) return
+    if (this.hostEl.parentElement !== container) {
+      container.replaceChildren(this.hostEl)
+    }
+    if (!this.opened) {
+      this.term.open(this.hostEl)
+      this.opened = true
+      this.attachWebgl()
+    }
+    this.fit()
+  }
+
+  focus(): void {
+    if (!this.disposed && this.opened) {
+      this.term.focus()
+    }
+  }
+
+  fit(): { cols: number; rows: number } {
+    if (this.disposed || !this.opened) {
+      return { cols: this.snapshot.cols, rows: this.snapshot.rows }
+    }
+    const { clientWidth, clientHeight } = this.hostEl
+    if (clientWidth < 20 || clientHeight < 20) {
+      return { cols: this.snapshot.cols, rows: this.snapshot.rows }
+    }
+    try {
+      this.fitAddon.fit()
+    } catch {
+      return { cols: this.snapshot.cols, rows: this.snapshot.rows }
+    }
+    const cols = this.term.cols
+    const rows = this.term.rows
+    if (cols !== this.snapshot.cols || rows !== this.snapshot.rows) {
+      this.patchSnapshot({ cols, rows })
+    }
+    this.syncRemoteSize()
+    return { cols, rows }
+  }
+
+  async connect(isReconnect = false): Promise<void> {
+    if (this.disposed || this.connecting) return
+    this.connecting = true
+
+    if (isReconnect && this.opened) {
+      this.term.write(`\r\n\x1b[90m── ${t('── 正在重新建立 SSH 终端连接… ──')} ──\x1b[0m\r\n`)
+    }
+
+    this.patchSnapshot({ status: 'connecting', message: '' })
+    const { cols, rows } = this.fit()
+
+    const res = await window.remoteApi.terminal.open({
+      sessionId: this.sessionId,
+      cols,
+      rows,
+      term: 'xterm-256color'
+    })
+    this.connecting = false
+
+    if (this.disposed) {
+      if (res.ok) {
+        this.registry.unbindTerminal(res.data.terminalId)
+        void window.remoteApi.terminal.close(res.data.terminalId)
+      }
+      return
+    }
+
+    if (!res.ok) {
+      this.patchSnapshot({ status: 'error', message: res.error, terminalId: null })
+      return
+    }
+
+    this.terminalId = res.data.terminalId
+    this.lastSentCols = cols
+    this.lastSentRows = rows
+    this.patchSnapshot({
+      status: 'connected',
+      message: '',
+      terminalId: res.data.terminalId,
+      negotiated: res.data.negotiated
+    })
+
+    this.registry.bindTerminal(res.data.terminalId, this)
+    this.fit()
+    this.focus()
+  }
+
+  async pasteFromClipboard(): Promise<void> {
+    if (this.disposed || this.snapshot.status !== 'connected') return
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text) this.term.paste(text)
+    } catch {
+      // Clipboard access denied or empty.
+    }
+  }
+
+  copySelection(): boolean {
+    const text = this.term.getSelection()
+    if (!text) return false
+    void navigator.clipboard.writeText(text)
+    return true
+  }
+
+  find(term: string, direction: 'next' | 'prev', opts: Omit<ISearchOptions, 'decorations'>): boolean {
+    if (!term) {
+      this.clearSearch()
+      return false
+    }
+    const fullOpts: ISearchOptions = {
+      ...opts,
+      decorations: SEARCH_DECORATIONS
+    }
+    return direction === 'next'
+      ? this.searchAddon.findNext(term, fullOpts)
+      : this.searchAddon.findPrevious(term, fullOpts)
+  }
+
+  clearSearch(): void {
+    this.searchAddon.clearDecorations()
+    this.patchSnapshot({ searchResultIndex: -1, searchResultCount: 0 })
+  }
+
+  /** Called by TerminalRegistry when data arrives for this pane's active channel. */
+  handleRemoteData(event: TerminalDataEvent): void {
+    if (this.disposed) return
+    this.pendingChunks.push(event.data)
+    this.pendingBytes += event.bytes
+    if (this.flushTimer === null) {
+      this.flushTimer = window.setTimeout(() => {
+        this.flushTimer = null
+        this.flushPending()
+      }, WRITE_BATCH_MS)
+    }
+  }
+
+  handleRemoteExit(event: TerminalExitEvent): void {
+    if (this.disposed || this.terminalId !== event.terminalId) return
+    this.flushPending()
+    this.registry.unbindTerminal(event.terminalId)
+    this.terminalId = null
+
+    const parts: string[] = []
+    if (event.reason) parts.push(event.reason)
+    if (typeof event.code === 'number') parts.push(t('退出码 {code}', { code: event.code }))
+    if (event.signal) parts.push(t('信号 {signal}', { signal: event.signal }))
+    const summary = parts.length > 0 ? parts.join(' · ') : t('终端会话已结束')
+
+    if (this.opened) {
+      this.term.write(`\r\n\x1b[33m── ${summary} ──\x1b[0m\r\n`)
+    }
+    this.patchSnapshot({
+      status: 'disconnected',
+      message: summary,
+      terminalId: null
+    })
+  }
+
+  destroy(): void {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.flushTimer !== null) {
+      window.clearTimeout(this.flushTimer)
+      this.flushTimer = null
+    }
+    if (this.terminalId) {
+      const tid = this.terminalId
+      this.terminalId = null
+      this.registry.unbindTerminal(tid)
+      void window.remoteApi.terminal.close(tid)
+    }
+    this.webglAddon?.dispose()
+    this.webglAddon = null
+    this.term.dispose()
+    this.hostEl.remove()
+    this.listeners.clear()
+  }
+
+  private attachWebgl(): void {
+    try {
+      const webgl = new WebglAddon()
+      webgl.onContextLoss(() => {
+        webgl.dispose()
+        if (this.webglAddon === webgl) {
+          this.webglAddon = null
+          this.patchSnapshot({ renderer: 'dom' })
+        }
+      })
+      this.term.loadAddon(webgl)
+      this.webglAddon = webgl
+      this.patchSnapshot({ renderer: 'webgl' })
+    } catch {
+      this.webglAddon = null
+      this.patchSnapshot({ renderer: 'dom' })
+    }
+  }
+
+  private flushPending(): void {
+    if (this.disposed || this.pendingChunks.length === 0) return
+    const payload =
+      this.pendingChunks.length === 1 ? this.pendingChunks[0] : this.pendingChunks.join('')
+    const bytes = this.pendingBytes
+    const tid = this.terminalId
+    this.pendingChunks = []
+    this.pendingBytes = 0
+
+    // Ack back to main only after xterm.js finishes parsing this batch.
+    this.term.write(payload, () => {
+      if (tid && !this.disposed) {
+        window.remoteApi.terminal.ack({ terminalId: tid, bytes })
+      }
+    })
+  }
+
+  private syncRemoteSize(): void {
+    if (!this.terminalId || this.snapshot.status !== 'connected') return
+    const cols = this.term.cols
+    const rows = this.term.rows
+    if (cols === this.lastSentCols && rows === this.lastSentRows) return
+    this.lastSentCols = cols
+    this.lastSentRows = rows
+    void window.remoteApi.terminal.resize({ terminalId: this.terminalId, cols, rows })
+  }
+
+  private patchSnapshot(patch: Partial<PaneSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...patch }
+    for (const listener of this.listeners) {
+      listener(this.snapshot)
+    }
+  }
+}
+
+class TerminalRegistry {
+  private byPane = new Map<string, TerminalInstance>()
+  private byTerminalId = new Map<string, TerminalInstance>()
+  private early = new Map<string, EarlyQueue>()
+  private initialized = false
+  private inputDispatcher: ((sourcePaneId: string, data: string) => void) | null = null
+
+  setInputDispatcher(dispatcher: ((sourcePaneId: string, data: string) => void) | null): void {
+    this.inputDispatcher = dispatcher
+  }
+
+  /** Dispatches keyboard input through the sync dispatcher, falling back to the source pane. */
+  dispatchInput(sourcePaneId: string, data: string): void {
+    if (!data) return
+    if (this.inputDispatcher) {
+      this.inputDispatcher(sourcePaneId, data)
+      return
+    }
+    this.get(sourcePaneId)?.sendRaw(data)
+  }
+
+  /** Sends raw text directly to a specific pane (used for synced broadcast writes). */
+  sendRaw(paneId: string, data: string): boolean {
+    if (!data) return false
+    const instance = this.get(paneId)
+    return instance ? instance.sendRaw(data) : false
+  }
+
+  ensureListeners(): void {
+    if (this.initialized) return
+    this.initialized = true
+
+    window.remoteApi.terminal.onData((event) => {
+      const target = this.byTerminalId.get(event.terminalId)
+      if (target) {
+        target.handleRemoteData(event)
+        return
+      }
+      // Buffer briefly if data arrives before terminal:open resolves on renderer side.
+      let queue = this.early.get(event.terminalId)
+      if (!queue) {
+        queue = { chunks: [] }
+        this.early.set(event.terminalId, queue)
+      }
+      if (queue.chunks.length < 200) queue.chunks.push(event)
+    })
+
+    window.remoteApi.terminal.onExit((event) => {
+      const target = this.byTerminalId.get(event.terminalId)
+      if (target) {
+        target.handleRemoteExit(event)
+        return
+      }
+      let queue = this.early.get(event.terminalId)
+      if (!queue) {
+        queue = { chunks: [] }
+        this.early.set(event.terminalId, queue)
+      }
+      queue.exit = event
+    })
+  }
+
+  getOrCreate(paneId: string, sessionId: string): TerminalInstance {
+    this.ensureListeners()
+    let instance = this.byPane.get(paneId)
+    if (!instance) {
+      instance = new TerminalInstance(this, paneId, sessionId)
+      this.byPane.set(paneId, instance)
+    }
+    return instance
+  }
+
+  get(paneId: string): TerminalInstance | undefined {
+    return this.byPane.get(paneId)
+  }
+
+  bindTerminal(terminalId: string, instance: TerminalInstance): void {
+    this.byTerminalId.set(terminalId, instance)
+    const buffered = this.early.get(terminalId)
+    if (buffered) {
+      this.early.delete(terminalId)
+      for (const chunk of buffered.chunks) {
+        instance.handleRemoteData(chunk)
+      }
+      if (buffered.exit) {
+        instance.handleRemoteExit(buffered.exit)
+      }
+    }
+  }
+
+  unbindTerminal(terminalId: string): void {
+    this.byTerminalId.delete(terminalId)
+    this.early.delete(terminalId)
+  }
+
+  destroy(paneId: string): void {
+    const instance = this.byPane.get(paneId)
+    if (!instance) return
+    this.byPane.delete(paneId)
+    instance.destroy()
+  }
+
+  destroyAll(): void {
+    for (const paneId of [...this.byPane.keys()]) {
+      this.destroy(paneId)
+    }
+  }
+}
+
+export const terminalRegistry = new TerminalRegistry()

@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          if ($pkg.version -ne $tag) {
+            Write-Error "Tag version '$tag' does not match package.json version '$($pkg.version)'"
+            exit 1
+          }
+          Write-Host "Version verified: $tag"
+
+      - name: Verify release repository configuration
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $builder = Get-Content electron-builder.yml -Raw
+          $builderOwnerMatch = [regex]::Match($builder, '(?m)^\s*owner:\s*([^\s]+)\s*$')
+          $builderRepoMatch = [regex]::Match($builder, '(?m)^\s*repo:\s*([^\s]+)\s*$')
+          if (-not $builderOwnerMatch.Success -or -not $builderRepoMatch.Success) {
+            Write-Error 'Could not find publish.owner / publish.repo in electron-builder.yml'
+            exit 1
+          }
+          $builderOwner = $builderOwnerMatch.Groups[1].Value.Trim([char[]]@("'", '"'))
+          $builderRepo = $builderRepoMatch.Groups[1].Value.Trim([char[]]@("'", '"'))
+
+          $ts = Get-Content src/main/updater/index.ts -Raw
+          $tsOwnerMatch = [regex]::Match($ts, "GITHUB_OWNER\s*=\s*'([^']+)'")
+          $tsRepoMatch = [regex]::Match($ts, "GITHUB_REPO\s*=\s*'([^']+)'")
+          if (-not $tsOwnerMatch.Success -or -not $tsRepoMatch.Success) {
+            Write-Error 'Could not find GITHUB_OWNER / GITHUB_REPO in src/main/updater/index.ts'
+            exit 1
+          }
+          $tsOwner = $tsOwnerMatch.Groups[1].Value
+          $tsRepo = $tsRepoMatch.Groups[1].Value
+
+          foreach ($value in @($builderOwner, $builderRepo, $tsOwner, $tsRepo)) {
+            if ([string]::IsNullOrWhiteSpace($value) -or $value -like '*__GITHUB_*') {
+              Write-Error "Release repository placeholder is not replaced: '$value'"
+              exit 1
+            }
+          }
+          if ($builderOwner -cne $tsOwner -or $builderRepo -cne $tsRepo) {
+            Write-Error "Repository mismatch: electron-builder.yml=$builderOwner/$builderRepo, updater=$tsOwner/$tsRepo"
+            exit 1
+          }
+          Write-Host "Release repository verified: $builderOwner/$builderRepo"
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Updater unit tests
+        run: pnpm run test:updater
+
+      - name: Build renderer and main
+        run: pnpm run build
+
+      - name: Build packages
+        run: pnpm exec electron-builder --win --publish never
+
+      - name: Assert release artifacts
+        shell: pwsh
+        run: |
+          $dist = Join-Path (Get-Location) 'dist'
+          $errors = @()
+          if (-not (Test-Path (Join-Path $dist 'latest.yml'))) {
+            $errors += 'missing latest.yml'
+          }
+          if (-not (Get-ChildItem $dist -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)) {
+            $errors += 'missing *-setup.exe'
+          }
+          if (-not (Get-ChildItem $dist -Filter '*-setup.exe.blockmap' -File -ErrorAction SilentlyContinue)) {
+            $errors += 'missing *-setup.exe.blockmap'
+          }
+          if (-not (Get-ChildItem $dist -Filter '*-portable.exe' -File -ErrorAction SilentlyContinue)) {
+            $errors += 'missing *-portable.exe'
+          }
+          if ($errors.Count -gt 0) {
+            Write-Error ("Release artifact check failed: " + ($errors -join ', '))
+            exit 1
+          }
+          Write-Host 'All required release artifacts are present:'
+          Get-ChildItem $dist -File | Select-Object Name, Length
+
+      - name: Publish GitHub Release (tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $dist = Join-Path (Get-Location) 'dist'
+          $latest = Get-Content (Join-Path $dist 'latest.yml') -Raw
+          $pathMatch = [regex]::Match($latest, '(?m)^path:\s*(\S+)\s*$')
+          if (-not $pathMatch.Success) {
+            Write-Error 'latest.yml is missing path'
+            exit 1
+          }
+          $setupAsset = $pathMatch.Groups[1].Value.Trim([char[]]@("'", '"'))
+          $setupFile = Get-ChildItem $dist -Filter '*-setup.exe' -File | Select-Object -First 1
+          $blockmapFile = Get-ChildItem $dist -Filter '*-setup.exe.blockmap' -File | Select-Object -First 1
+          $portableFile = Get-ChildItem $dist -Filter '*-portable.exe' -File | Select-Object -First 1
+          if (-not $setupFile -or -not $blockmapFile -or -not $portableFile) {
+            Write-Error 'Required release artifacts are missing'
+            exit 1
+          }
+
+          # electron-builder's GitHub provider replaces spaces in asset names
+          # (latest.yml references the safe hyphenated names). Upload copies
+          # under those exact names so auto-update downloads resolve.
+          $setupSafeName = $setupFile.Name -replace ' ', '-'
+          if ($setupSafeName -ne $setupAsset) {
+            Write-Error "latest.yml setup asset '$setupAsset' does not match output '$setupSafeName'"
+            exit 1
+          }
+          $blockmapAsset = $blockmapFile.Name -replace ' ', '-'
+          if ($blockmapAsset -ne "$setupAsset.blockmap") {
+            Write-Error "Blockmap asset '$blockmapAsset' does not match '$setupAsset.blockmap'"
+            exit 1
+          }
+          $portableAsset = $portableFile.Name -replace ' ', '-'
+
+          $uploadDir = Join-Path $env:RUNNER_TEMP 'release-assets'
+          if (Test-Path $uploadDir) { Remove-Item $uploadDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $uploadDir | Out-Null
+          Copy-Item (Join-Path $dist 'latest.yml') (Join-Path $uploadDir 'latest.yml')
+          Copy-Item $setupFile.FullName (Join-Path $uploadDir $setupAsset)
+          Copy-Item $blockmapFile.FullName (Join-Path $uploadDir $blockmapAsset)
+          Copy-Item $portableFile.FullName (Join-Path $uploadDir $portableAsset)
+
+          $assets = @(
+            (Join-Path $uploadDir 'latest.yml'),
+            (Join-Path $uploadDir $setupAsset),
+            (Join-Path $uploadDir $blockmapAsset),
+            (Join-Path $uploadDir $portableAsset)
+          )
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag --title "Remote Terminal $tag" --notes "Automated release for $tag" @assets
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload workflow artifact (manual dispatch)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-terminal-windows
+          path: |
+            dist/latest.yml
+            dist/*.exe
+            dist/*.blockmap

@@ -1,0 +1,373 @@
+import { app, BrowserWindow, dialog, shell } from 'electron'
+import { join, resolve } from 'path'
+import { autoUpdater } from 'electron-updater'
+import { registerIpc } from './ipc'
+import { initDatabase, closeDatabase, getDb } from './store/db'
+import { getSettings, settingsEvents, updateSettings } from './store/settings'
+import { tr } from './i18n'
+import { sshPool, configureSshPoolDependencies } from './ssh/pool'
+import { openProxySocket } from './ssh/proxy'
+import { PortForwardManager } from './ssh/portForward'
+import { getKnownHost, saveKnownHost } from './security/knownHosts'
+import {
+  getSession,
+  getSessionWithSecret,
+  listSessions,
+  touchSessionLastUsed,
+  setSessionDbProvider,
+  setSessionSecretCryptoProvider,
+  setSessionActivityProvider
+} from './store/sessions'
+import { setSessionGroupDbProvider } from './store/sessionGroups'
+import { createSystemRdpLauncher } from './rdp/launcher'
+import { setPortForwardDbProvider } from './store/portForwards'
+import { readRemoteFile, readdirRemote } from './sftp/remote'
+import { decodeTextBuffer } from './sftp/text'
+import { createMcpController, type McpController } from './mcp'
+import { setMcpDbProvider } from './mcp/grants'
+import { setMcpTokenCryptoProvider } from './mcp/token'
+import type { McpToolDeps } from './mcp/tools'
+import { encryptSecret, decryptSecret } from './store/secrets'
+import { MonitorManager } from './monitor/manager'
+import { MONITOR_PROBE_COMMAND } from './monitor/probe'
+import { terminalManager, terminalLogManager } from './ssh/shell'
+import { setEfficiencyDbProvider } from './efficiency/db'
+import { sftpConnection } from './sftp/connection'
+import {
+  agentRunner,
+  recoverInterruptedRuns,
+  setMonitorSnapshotProvider,
+  setNetworkContextProvider
+} from './ai/runtime'
+import { destroyTray, ensureTray, isQuitting, refreshTrayMenu, setQuitting } from './tray'
+import { applyAppMenu, refreshAppMenu } from './menu'
+import {
+  createUpdateController,
+  fetchGithubLatestRelease,
+  type UpdateController
+} from './updater'
+import type { AppSettings, SessionNetworkContext } from '@shared/types'
+
+let updateController: UpdateController | null = null
+let mcpController: McpController | null = null
+const monitorManager = new MonitorManager({
+  pool: sshPool,
+  probeCommand: MONITOR_PROBE_COMMAND
+})
+const portForwardManager = new PortForwardManager({ pool: sshPool })
+
+// Fresh cached snapshots (<= 5s old, with data) are returned directly; otherwise
+// a single probe is triggered. Injected here to avoid runtime <-> main cycles.
+async function getMonitorSnapshotForAi(sessionId: string, refresh: boolean) {
+  const snapshot = monitorManager.getSnapshot(sessionId)
+  if (
+    !refresh &&
+    snapshot.latest &&
+    snapshot.lastSampledAt !== null &&
+    Date.now() - snapshot.lastSampledAt <= 5000
+  ) {
+    return snapshot
+  }
+  return monitorManager.refresh(sessionId)
+}
+setMonitorSnapshotProvider(getMonitorSnapshotForAi)
+
+/**
+ * Read-only network topology for the built-in Agent and MCP tools.
+ * Only uses session metadata + jump chain names + port-forward state; never
+ * reads any password, proxy secret or private key content.
+ */
+function getSessionNetworkContext(sessionId: string): SessionNetworkContext | null {
+  try {
+    const session = listSessions().find((item) => item.id === sessionId)
+    if (!session || session.type !== 'ssh') return null
+    const { rules, states } = portForwardManager.list(sessionId)
+    const stateByRule = new Map(states.map((state) => [state.ruleId, state]))
+    const chain = sshPool.getJumpChainSummary(sessionId)
+    return {
+      sessionId: session.id,
+      sessionName: session.name,
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      jumpChain: chain.length > 0 ? chain : [session.name],
+      proxyType: session.proxyType,
+      proxyHost: session.proxyHost,
+      proxyPort: session.proxyPort,
+      portForwards: rules.map((rule) => {
+        const state = stateByRule.get(rule.id)
+        return {
+          name: rule.name,
+          type: rule.type,
+          bindHost: rule.bindHost,
+          bindPort: rule.bindPort,
+          targetHost: rule.targetHost,
+          targetPort: rule.targetPort,
+          status: state?.status ?? 'stopped',
+          activeConnections: state?.activeConnections ?? 0,
+          bytesIn: state?.bytesIn ?? 0,
+          bytesOut: state?.bytesOut ?? 0
+        }
+      })
+    }
+  } catch {
+    return null
+  }
+}
+setNetworkContextProvider(getSessionNetworkContext)
+
+function createWindow(): void {
+  const win = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 900,
+    minHeight: 600,
+    title: 'Remote Terminal',
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false
+    }
+  })
+
+  win.once('ready-to-show', () => win.show())
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url)) shell.openExternal(url)
+    return { action: 'deny' }
+  })
+
+  // Block in-page navigation away from the bundled renderer.
+  win.webContents.on('will-navigate', (event, url) => {
+    const devUrl = process.env['ELECTRON_RENDERER_URL']
+    const allowed = devUrl ? url.startsWith(devUrl) : url.startsWith('file://')
+    if (!allowed) {
+      event.preventDefault()
+      if (/^https?:\/\//.test(url)) shell.openExternal(url)
+    }
+  })
+
+  // Close behavior: ask the user, or follow the remembered choice (exit / minimize to tray).
+  win.on('close', (event) => {
+    if (isQuitting()) return
+    let closeAction: 'ask' | 'exit' | 'tray' = 'ask'
+    try {
+      closeAction = getSettings().closeAction
+    } catch {
+      // Fall back to asking if settings cannot be loaded.
+    }
+    if (closeAction === 'exit') return
+    if (closeAction === 'tray') {
+      event.preventDefault()
+      win.hide()
+      ensureTray()
+      return
+    }
+    // Ask mode: default to minimizing to tray so an accidental click never kills sessions.
+    event.preventDefault()
+    void dialog
+      .showMessageBox(win, {
+        type: 'question',
+        title: tr('关闭主窗口'),
+        message: tr('关闭窗口时希望如何处理？'),
+        detail: tr('选择“最小化到托盘”会在后台保留 SSH 连接与正在运行的任务；选择“退出程序”会结束所有连接。'),
+        buttons: [tr('最小化到托盘'), tr('退出程序'), tr('取消')],
+        defaultId: 0,
+        cancelId: 2,
+        checkboxLabel: tr('记住我的选择'),
+        checkboxChecked: false,
+        noLink: true
+      })
+      .then((result) => {
+        if (result.response === 2 || win.isDestroyed()) return
+        if (result.checkboxChecked) {
+          try {
+            updateSettings({ closeAction: result.response === 1 ? 'exit' : 'tray' })
+          } catch {
+            // Persisting the preference is best-effort.
+          }
+        }
+        if (result.response === 1) {
+          setQuitting(true)
+          app.quit()
+        } else {
+          win.hide()
+          ensureTray()
+        }
+      })
+  })
+
+  if (process.env['ELECTRON_RENDERER_URL']) {
+    win.loadURL(process.env['ELECTRON_RENDERER_URL'])
+  } else {
+    win.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+}
+
+app.setName('remote-terminal')
+
+// Isolated verification can redirect userData to a temporary directory without
+// touching the user's real session database.
+const userDataOverride = process.env.REMOTE_TERMINAL_USER_DATA_DIR
+if (userDataOverride && userDataOverride.trim()) {
+  // Never fall back to the real profile if test isolation fails.
+  app.setPath('userData', resolve(userDataOverride.trim()))
+}
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    const win = BrowserWindow.getAllWindows()[0]
+    if (win) {
+      if (win.isMinimized()) win.restore()
+      if (!win.isVisible()) win.show()
+      win.focus()
+    }
+  })
+
+  app.whenReady().then(() => {
+    app.setAppUserModelId('com.remote-terminal.app')
+    initDatabase()
+    setSessionDbProvider(() => getDb())
+    setSessionSecretCryptoProvider({
+      encrypt: (plain) => encryptSecret(plain),
+      decrypt: (ciphertext) => decryptSecret(ciphertext)
+    })
+    setSessionActivityProvider((sessionId) => sshPool.status(sessionId) !== 'disconnected')
+    setSessionGroupDbProvider(() => getDb())
+    setEfficiencyDbProvider(() => getDb())
+    setPortForwardDbProvider(() => getDb())
+    setMcpDbProvider(() => getDb())
+    setMcpTokenCryptoProvider({
+      encrypt: (plain) => encryptSecret(plain),
+      decrypt: (ciphertext) => decryptSecret(ciphertext)
+    })
+    configureSshPoolDependencies({
+      getSessionWithSecret,
+      listSessions,
+      getKnownHost,
+      saveKnownHost,
+      openProxySocket
+    })
+    recoverInterruptedRuns()
+    updateController = createUpdateController({
+      isPackaged: app.isPackaged,
+      portable: Boolean(process.env.PORTABLE_EXECUTABLE_DIR),
+      currentVersion: app.getVersion(),
+      updater: autoUpdater,
+      getSettings,
+      updateSettings,
+      setQuitting,
+      destroyTray,
+      ensureTray,
+      getCloseAction: () => getSettings().closeAction,
+      fetchLatestRelease: fetchGithubLatestRelease,
+      translate: tr
+    })
+    const mcpToolDeps: McpToolDeps = {
+      pool: sshPool,
+      getDb,
+      listSessions,
+      getNetworkContext: getSessionNetworkContext,
+      readTerminalOutput: (sessionId, maxChars) => {
+        const ids = terminalManager.listTerminalIds(sessionId)
+        const terminalId = ids[ids.length - 1]
+        return terminalId ? terminalManager.readCleanBuffer(terminalId, maxChars) : ''
+      },
+      sftp: {
+        readFile: async (sessionId, path, maxBytes, encoding) => {
+          const sftp = await sftpConnection.getChannel(sessionId)
+          const buffer = await readRemoteFile(sftp, path, maxBytes)
+          const decoded = decodeTextBuffer(buffer, encoding)
+          return { content: decoded.content, encoding: decoded.encoding }
+        },
+        listDir: async (sessionId, path) => {
+          const sftp = await sftpConnection.getChannel(sessionId)
+          const entries = await readdirRemote(sftp, path)
+          return entries
+            .filter((entry) => entry.filename !== '.' && entry.filename !== '..')
+            .map((entry) => ({
+              filename: entry.filename,
+              isDirectory: entry.attrs.isDirectory,
+              isSymlink: entry.attrs.isSymlink,
+              size: entry.attrs.size
+            }))
+        }
+      },
+      getMonitorSnapshot: getMonitorSnapshotForAi
+    }
+    mcpController = createMcpController({
+      getSettings,
+      updateSettings,
+      toolDeps: mcpToolDeps,
+      serverInfo: { name: 'remote-terminal', version: app.getVersion() }
+    })
+    const rdpLauncher = createSystemRdpLauncher({
+      getSession,
+      touchLastUsed: touchSessionLastUsed,
+      confirmDrives: async (target, drives) => {
+        const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+        if (!win) return 'cancel'
+        const { response } = await dialog.showMessageBox(win, {
+          type: 'warning',
+          title: tr('确认共享本地驱动器'),
+          message: `${tr('远程桌面目标：')}${target}`,
+          detail: `${tr('将共享以下本地驱动器：')}${drives.map((d) => `${d}:`).join(', ')}\n${tr('请核对目标和盘符。仅此次不共享会同时关闭驱动器和剪贴板共享。')}`,
+          buttons: [tr('取消'), tr('仅此次不共享'), tr('确认共享并启动')],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true
+        })
+        if (win.isDestroyed()) return 'cancel'
+        return response === 2 ? 'share' : response === 1 ? 'no-share' : 'cancel'
+      },
+      baseDir: () => join(app.getPath('temp'), 'remote-terminal-rdp')
+    })
+    registerIpc(updateController, monitorManager, portForwardManager, mcpController, rdpLauncher)
+    applyAppMenu()
+    createWindow()
+    updateController.start()
+    void mcpController.applySettings()
+
+    // Keep the tray icon and native menu in sync with settings changes.
+    settingsEvents.on('changed', (next: AppSettings) => {
+      if (next.closeAction === 'tray') ensureTray()
+      refreshTrayMenu()
+      refreshAppMenu()
+      // Auto-download stays explicitly controlled by the updater controller in
+      // update-available; never let electron-updater download on its own.
+      if (updateController) autoUpdater.autoDownload = false
+    })
+
+    if (getSettings().closeAction === 'tray') ensureTray()
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    })
+  })
+}
+
+app.on('before-quit', () => {
+  updateController?.dispose()
+  void mcpController?.stop()
+  setQuitting(true)
+  destroyTray()
+  agentRunner.dispose()
+  monitorManager.dispose()
+  terminalManager.closeAll()
+  void terminalLogManager.closeAll()
+  sftpConnection.closeAll()
+  portForwardManager.stopAll()
+  sshPool.disconnectAll()
+  closeDatabase()
+})
+
+app.on('window-all-closed', () => {
+  // With tray mode the window is hidden rather than closed, so this only fires on real quit.
+  if (process.platform !== 'darwin') app.quit()
+})

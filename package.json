@@ -1,0 +1,49 @@
+{
+  "name": "remote-terminal",
+  "version": "0.1.0",
+  "description": "A Windows remote operations desktop client: SSH terminal, SFTP, monitoring and RDP launcher",
+  "main": "./out/main/index.js",
+  "author": "Remote Terminal",
+  "private": true,
+  "scripts": {
+    "dev": "electron-vite dev",
+    "start": "electron-vite preview",
+    "build": "npm run typecheck && electron-vite build",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
+    "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "test:updater": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/updater/index.test.mjs",
+    "test:monitor": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/monitor/index.test.mjs",
+    "test:network": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/network/index.test.mjs",
+    "test:mcp": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/mcp/index.test.mjs",
+    "test:m5": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/m5/index.test.mjs",
+    "test": "npm run test:updater && npm run test:monitor && npm run test:ai && npm run test:efficiency && npm run test:network && npm run test:mcp && npm run test:m5",
+    "pack": "npm run build && electron-builder --win --dir",
+    "dist": "npm run build && electron-builder --win",
+    "test:ai": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/ai/index.test.mjs",
+    "test:efficiency": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/efficiency/index.test.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
+    "@xterm/addon-webgl": "^0.19.0",
+    "@xterm/xterm": "^6.0.0",
+    "electron-updater": "^6.8.3",
+    "iconv-lite": "^0.7.3",
+    "ssh2": "^2.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/ssh2": "1.15.6",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.5"
+  }
+}
