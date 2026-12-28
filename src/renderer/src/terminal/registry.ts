@@ -13,6 +13,7 @@ import type {
 import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance'
 import { searchDecorationsFor, TERMINAL_FONT_STACKS, terminalThemeFor } from './theme'
 import { TerminalWheelAccumulator } from './fontWheel'
+import { normalizePasteNewlines } from '@shared/sendGuard'
 import { t } from '../i18n'
 
 export type PaneConnectionStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
@@ -28,6 +29,8 @@ export interface PaneSnapshot {
   negotiated?: NegotiatedInfo
   searchResultIndex: number
   searchResultCount: number
+  /** True once any remote output or local notice has been written to this terminal. */
+  hasOutput: boolean
 }
 
 export interface ShortcutHooks {
@@ -37,6 +40,12 @@ export interface ShortcutHooks {
   onAiDiagnose: () => void
   /** Ctrl+wheel over this terminal: positive zooms in, negative zooms out. */
   onAdjustTerminalFontSize?: (steps: number) => void
+  /** Whole-block paste requested via Ctrl+V / right-click / native menu. */
+  onPasteClipboard?: () => void
+  /** Paste event carrying clipboard text directly (native menu / browser paste). */
+  onPasteText?: (text: string) => void
+  /** Global quick find shortcut requested from inside the terminal. */
+  onQuickFind?: () => void
 }
 
 interface EarlyQueue {
@@ -70,6 +79,21 @@ export class TerminalInstance {
   }
   private readonly onWindowBlur = (): void => {
     this.wheelAccumulator.reset()
+  }
+  /**
+   * Capture paste events before xterm's hidden textarea listener so native
+   * menu Paste (role: paste) and browser paste obey the same send guard as
+   * Ctrl+V and right-click.
+   */
+  private readonly onHostPaste = (ev: ClipboardEvent): void => {
+    if (this.disposed) return
+    const text =
+      ev.clipboardData?.getData('text/plain') ?? ev.clipboardData?.getData('text') ?? ''
+    if (!text) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    // The pane hook routes through the send guard; never paste bypassing it.
+    this.hooks?.onPasteText?.(text)
   }
   /**
    * xterm 6.0's scrollable element consumes wheel events in the bubble phase
@@ -109,7 +133,8 @@ export class TerminalInstance {
     rows: 24,
     terminalId: null,
     searchResultIndex: -1,
-    searchResultCount: 0
+    searchResultCount: 0,
+    hasOutput: false
   }
 
   private listeners = new Set<(snap: PaneSnapshot) => void>()
@@ -182,6 +207,7 @@ export class TerminalInstance {
       if (mod && ev.shiftKey && ev.code === 'KeyC') {
         const text = this.term.getSelection()
         if (text) void navigator.clipboard.writeText(text)
+        ev.preventDefault()
         return false
       }
 
@@ -190,34 +216,47 @@ export class TerminalInstance {
         const text = this.term.getSelection()
         if (text) void navigator.clipboard.writeText(text)
         this.term.clearSelection()
+        ev.preventDefault()
         return false
       }
 
       // Ctrl+Shift+V or Ctrl+V: paste from clipboard using xterm bracketed paste support.
       if (mod && ev.code === 'KeyV') {
         void this.pasteFromClipboard()
+        ev.preventDefault()
+        return false
+      }
+
+      // Ctrl+Shift+P: open global quick find.
+      if (mod && ev.shiftKey && ev.code === 'KeyP') {
+        this.hooks?.onQuickFind?.()
+        ev.preventDefault()
         return false
       }
 
       // Ctrl+Shift+F: open/focus terminal search.
       if (mod && ev.shiftKey && ev.code === 'KeyF') {
         this.hooks?.onToggleSearch()
+        ev.preventDefault()
         return false
       }
 
       // Ctrl+Shift+D / Ctrl+Shift+E: split horizontal / vertical.
       if (mod && ev.shiftKey && ev.code === 'KeyD') {
         this.hooks?.onSplitHorizontal()
+        ev.preventDefault()
         return false
       }
       if (mod && ev.shiftKey && ev.code === 'KeyE') {
         this.hooks?.onSplitVertical()
+        ev.preventDefault()
         return false
       }
 
       // Ctrl+Shift+A: AI diagnose current selection (or default prompt).
       if (mod && ev.shiftKey && ev.code === 'KeyA') {
         this.hooks?.onAiDiagnose()
+        ev.preventDefault()
         return false
       }
 
@@ -225,6 +264,7 @@ export class TerminalInstance {
     })
 
     this.hostEl.addEventListener('wheel', this.onHostWheel, { capture: true, passive: false })
+    this.hostEl.addEventListener('paste', this.onHostPaste, { capture: true })
     window.addEventListener('keyup', this.onWindowKeyUp, true)
     window.addEventListener('blur', this.onWindowBlur)
   }
@@ -365,12 +405,36 @@ export class TerminalInstance {
 
   async pasteFromClipboard(): Promise<void> {
     if (this.disposed || this.snapshot.status !== 'connected') return
-    try {
-      const text = await navigator.clipboard.readText()
-      if (text) this.term.paste(text)
-    } catch {
-      // Clipboard access denied or empty.
+    // The pane hook routes through the send guard; never paste bypassing it.
+    this.hooks?.onPasteClipboard?.()
+  }
+
+  /**
+   * Sends pasted text using this terminal's own bracketed-paste mode, so a
+   * source pane's wrapping characters are never copied to targets with a
+   * different mode.
+   */
+  sendPasteText(text: string): boolean {
+    if (this.disposed || !this.terminalId || this.snapshot.status !== 'connected') return false
+    const normalized = normalizePasteNewlines(text)
+    const payload = this.term.modes.bracketedPasteMode
+      ? `\x1b[200~${normalized}\x1b[201~`
+      : normalized
+    if (!payload) return false
+    window.remoteApi.terminal.write({ terminalId: this.terminalId, data: payload })
+    return true
+  }
+
+  /** Returns the visible scrollback/buffer text for "copy on close" actions. */
+  getBufferText(): string {
+    if (this.disposed) return ''
+    const buffer = this.term.buffer.active
+    const lines: string[] = []
+    for (let i = 0; i < buffer.length; i += 1) {
+      const line = buffer.getLine(i)
+      lines.push(line ? line.translateToString(true) : '')
     }
+    return lines.join('\n').replace(/[ \t]+$/gm, '').trimEnd()
   }
 
   copySelection(): boolean {
@@ -454,6 +518,9 @@ export class TerminalInstance {
   /** Called by TerminalRegistry when data arrives for this pane's active channel. */
   handleRemoteData(event: TerminalDataEvent): void {
     if (this.disposed) return
+    if (!this.snapshot.hasOutput && event.data) {
+      this.patchSnapshot({ hasOutput: true })
+    }
     this.pendingChunks.push(event.data)
     this.pendingBytes += event.bytes
     if (this.flushTimer === null) {
@@ -482,7 +549,8 @@ export class TerminalInstance {
     this.patchSnapshot({
       status: 'disconnected',
       message: summary,
-      terminalId: null
+      terminalId: null,
+      hasOutput: true
     })
   }
 
@@ -491,6 +559,7 @@ export class TerminalInstance {
     this.disposed = true
     this.wheelAccumulator.reset()
     this.hostEl.removeEventListener('wheel', this.onHostWheel, { capture: true })
+    this.hostEl.removeEventListener('paste', this.onHostPaste, { capture: true })
     window.removeEventListener('keyup', this.onWindowKeyUp, true)
     window.removeEventListener('blur', this.onWindowBlur)
     if (this.flushTimer !== null) {

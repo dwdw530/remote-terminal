@@ -95,6 +95,7 @@ import {
 import type { MonitorManager } from '../monitor/manager'
 import type { McpController } from '../mcp'
 import type { AppearanceController } from '../appearance'
+import { getInstallGuard, setMainUiState } from '../exitGuard'
 import type {
   AiRunEvent,
   AiSendInput,
@@ -695,6 +696,33 @@ export function registerIpc(
       version: app.getVersion(),
       platform: process.platform
     }),
+    [IPC.appSetUiState]: (payload) => {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new Error('无效的界面状态参数')
+      }
+      const o = payload as Record<string, unknown>
+      if (typeof o.dirtyRemoteEditor !== 'boolean') {
+        throw new Error('无效的界面状态参数')
+      }
+      setMainUiState({ dirtyRemoteEditor: o.dirtyRemoteEditor })
+      return true
+    },
+    [IPC.appGetCloseImpact]: (payload) => {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new Error('无效的关闭影响查询参数')
+      }
+      const o = payload as Record<string, unknown>
+      const sessionIds = Array.isArray(o.sessionIds)
+        ? o.sessionIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : []
+      return {
+        activeSftpTransferCount: sftpManager.activeTransferCount(sessionIds),
+        activePortForwardCount: portForwardManager.activeCount(sessionIds),
+        activeAiRunCount: agentRunner.activeRunCount(sessionIds),
+        activeExecCount: sshPool.activeExecCount(sessionIds),
+        pendingApprovalCount: agentRunner.pendingApprovalCount(sessionIds)
+      }
+    },
     [IPC.sshConnect]: async (payload) => {
       if (typeof payload !== 'string' || !payload) throw new Error('无效的会话 ID')
       await sshPool.connect(payload)
@@ -967,11 +995,7 @@ export function registerIpc(
     [IPC.updateGetState]: () => updater.getState(),
     [IPC.updateCheck]: () => updater.checkForUpdates(false),
     [IPC.updateDownload]: () => updater.downloadUpdate(),
-    [IPC.updateGetInstallGuard]: () => ({
-      activeSshCount: sshPool.activeCount(),
-      activeSftpTransferCount: sftpManager.activeTransferCount(),
-      activeAiRunCount: agentRunner.activeRunCount()
-    }),
+    [IPC.updateGetInstallGuard]: () => getInstallGuard(),
     [IPC.updateInstall]: () => {
       updater.installUpdate()
       return true

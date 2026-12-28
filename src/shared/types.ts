@@ -466,6 +466,27 @@ export interface UpdateInstallGuard {
   activeSshCount: number
   activeSftpTransferCount: number
   activeAiRunCount: number
+  activeExecCount: number
+  activePortForwardCount: number
+  pendingApprovalCount: number
+  dirtyRemoteEditor: boolean
+}
+
+/** Tasks that keep running after closing a terminal pane/tab. */
+export interface CloseImpactGuard {
+  activeSftpTransferCount: number
+  activePortForwardCount: number
+  activeAiRunCount: number
+  activeExecCount: number
+  pendingApprovalCount: number
+}
+
+export interface CloseImpactInput {
+  sessionIds: string[]
+}
+
+export interface UiStateInput {
+  dirtyRemoteEditor: boolean
 }
 
 /* ---------- Server monitoring (M3) ---------- */
@@ -682,6 +703,46 @@ export interface AiToolCallInfo {
   endedAt?: number
 }
 
+export interface AiWritePreviewLine {
+  type: 'context' | 'add' | 'remove' | 'gap'
+  oldLine?: number
+  newLine?: number
+  text: string
+  /** Number of unchanged lines collapsed into a gap marker. */
+  skipped?: number
+}
+
+/**
+ * Local-only write review attached to write_file approvals. The current file
+ * content is read and compared in the main-process memory only; it is never
+ * sent to the model, audit log or persisted history.
+ */
+export interface AiWritePreview {
+  kind: 'create' | 'overwrite' | 'blocked'
+  /** Canonical reason key when kind === 'blocked'. */
+  blockedReason?: string
+  host: string
+  sessionName?: string
+  path: string
+  /** Actual encoding of the bytes that would be written. */
+  encoding: RemoteTextEncoding
+  /** Actual line ending of the bytes that would be written. */
+  eol: RemoteTextEol
+  bom: boolean
+  currentEncoding?: RemoteTextEncoding
+  currentEol?: RemoteTextEol
+  currentBom?: boolean
+  /** Final written content decoded back from the actual encoded bytes (create/blocked). */
+  proposedText?: string
+  lines: AiWritePreviewLine[]
+  additions: number
+  deletions: number
+  /** False when the current file cannot be reliably compared; direct overwrite is blocked. */
+  canOverwrite: boolean
+  /** True when the target path is sensitive. */
+  sensitive?: boolean
+}
+
 export interface AiApprovalRequest {
   requestId: string
   runId: string
@@ -693,6 +754,8 @@ export interface AiApprovalRequest {
   risk: AiRiskLevel
   reason: string
   summary: string
+  /** Pre-write diff review for write_file approvals (local display only). */
+  writePreview?: AiWritePreview
   /** True when the call targets a sensitive system path and needs an explicit second confirmation. */
   sensitive?: boolean
   /** Distinguishes sensitive reads from sensitive writes in the confirmation UI. */

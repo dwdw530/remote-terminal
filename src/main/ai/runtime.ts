@@ -5,6 +5,9 @@ import { getProviderWithKey } from './providers'
 import { chatCompletion } from './llm'
 import { createAiFetch } from './http'
 import { executeTool } from './tools'
+import { sftpConnection } from '../sftp/connection'
+import { lstatRemoteOptional, readRemoteFile, statRemoteOptional } from '../sftp/remote'
+import { MAX_WRITE_PREVIEW_BYTES } from './writePreview.ts'
 import {
   appendMessage,
   conversationExists,
@@ -61,6 +64,42 @@ setAgentRunnerProductionDeps({
     monitorSnapshotProvider ? monitorSnapshotProvider(sessionId, refresh) : null,
   getSessionNetworkContext: (sessionId) =>
     networkContextProvider ? networkContextProvider(sessionId) : null,
+  readWriteTarget: async (sessionId, path, options) => {
+    try {
+      const sftp = await sftpConnection.getChannel(sessionId)
+      const linkStat = await lstatRemoteOptional(sftp, path)
+      if (linkStat?.isSymlink) {
+        return {
+          exists: true,
+          isSymlink: true,
+          isFile: false,
+          size: linkStat.size,
+          mtime: linkStat.mtime
+        }
+      }
+      const stat = await statRemoteOptional(sftp, path)
+      if (!stat) return { exists: false }
+      if (!stat.isFile) {
+        return { exists: true, isFile: false, size: stat.size, mtime: stat.mtime }
+      }
+      if (stat.size > MAX_WRITE_PREVIEW_BYTES) {
+        return {
+          exists: true,
+          isFile: true,
+          size: stat.size,
+          mtime: stat.mtime,
+          error: 'too_large' as const
+        }
+      }
+      if (options && options.allowContent === false) {
+        return { exists: true, isFile: true, size: stat.size, mtime: stat.mtime }
+      }
+      const bytes = await readRemoteFile(sftp, path, MAX_WRITE_PREVIEW_BYTES)
+      return { exists: true, isFile: true, size: stat.size, mtime: stat.mtime, bytes }
+    } catch {
+      return { exists: false, error: 'unreadable' as const }
+    }
+  },
   translate: tr,
   getLanguage: currentLanguage
 })

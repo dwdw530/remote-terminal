@@ -8,13 +8,26 @@ import {
   extractCommandPlaceholders,
   renderCommandTemplate
 } from '@shared/quickCommand'
+import { analyzeSendText, type SendSnapshot } from '@shared/sendGuard'
 import { t, useLanguage } from '../i18n'
 
 interface EfficiencyPanelProps {
   sessions: SessionRecord[]
   activeSessionId: string | null
   syncTargetCount: number
-  onSend: (text: string, execute: boolean) => boolean
+  onSend: (
+    text: string,
+    execute: boolean,
+    options?: { snapshot?: SendSnapshot; previewed?: boolean; origin?: string }
+  ) => boolean
+  captureSendSnapshot: () => SendSnapshot | null
+  describeSendTargets: (snapshot: SendSnapshot) => {
+    targetCount: number
+    hostCount: number
+    labels: string[]
+    sourceLabel: string
+  }
+  sendSnapshotStaleReason: (snapshot: SendSnapshot) => string | null
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
 }
@@ -70,6 +83,9 @@ export function EfficiencyPanel({
   activeSessionId,
   syncTargetCount,
   onSend,
+  captureSendSnapshot,
+  describeSendTargets,
+  sendSnapshotStaleReason,
   onClose,
   onNotice
 }: EfficiencyPanelProps): React.JSX.Element {
@@ -86,8 +102,10 @@ export function EfficiencyPanel({
   const [placeholderAction, setPlaceholderAction] = useState<{
     command: QuickCommandRecord
     execute: boolean
+    snapshot: SendSnapshot | null
   } | null>(null)
   const [placeholderValues, setPlaceholderValues] = useState<Record<string, string>>({})
+  const [placeholderExpanded, setPlaceholderExpanded] = useState(false)
 
   const [history, setHistory] = useState<CommandHistoryEntry[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
@@ -158,13 +176,14 @@ export function EfficiencyPanel({
   function openPlaceholderModal(command: QuickCommandRecord, execute: boolean): void {
     const placeholders = extractCommandPlaceholders(command.command)
     if (placeholders.length === 0) {
-      if (!onSend(command.command, execute)) return
+      onSend(command.command, execute, { origin: 'quick-command' })
       return
     }
     const values: Record<string, string> = {}
     for (const p of placeholders) values[p.key] = p.defaultValue ?? ''
     setPlaceholderValues(values)
-    setPlaceholderAction({ command, execute })
+    setPlaceholderExpanded(false)
+    setPlaceholderAction({ command, execute, snapshot: captureSendSnapshot() })
   }
 
   const placeholderPreview = useMemo(() => {
@@ -183,6 +202,20 @@ export function EfficiencyPanel({
     if (!placeholderAction) return []
     return extractCommandPlaceholders(placeholderAction.command.command)
   }, [placeholderAction])
+
+  const placeholderAnalysis = useMemo(() => {
+    if (!placeholderAction || placeholderPreview.error) return null
+    return analyzeSendText(placeholderPreview.text)
+  }, [placeholderAction, placeholderPreview])
+
+  const placeholderSummary = useMemo(() => {
+    if (!placeholderAction?.snapshot) return null
+    return describeSendTargets(placeholderAction.snapshot)
+  }, [placeholderAction, describeSendTargets])
+
+  const placeholderStale = placeholderAction?.snapshot
+    ? sendSnapshotStaleReason(placeholderAction.snapshot)
+    : null
 
   async function handleSaveQuick(): Promise<void> {
     if (!quickForm || savingQuick) return
@@ -452,7 +485,7 @@ export function EfficiencyPanel({
                   <button
                     type="button"
                     className="btn-ghost btn-xs"
-                    onClick={() => onSend(entry.command, false)}
+                    onClick={() => onSend(entry.command, false, { origin: 'history' })}
                   >
                     {t('填入终端')}
                   </button>
@@ -460,7 +493,7 @@ export function EfficiencyPanel({
                     type="button"
                     className="btn-primary btn-xs"
                     onClick={() => {
-                      if (onSend(entry.command, true)) void loadHistory()
+                      if (onSend(entry.command, true, { origin: 'history' })) void loadHistory()
                     }}
                   >
                     {t('重新执行')}
@@ -586,19 +619,83 @@ export function EfficiencyPanel({
                   </label>
                 ))}
               </div>
-              <div className="eff-preview-box">
-                <div className="eff-preview-label">{t('最终命令预览')}</div>
-                <code className="eff-preview-command">
-                  {placeholderPreview.error
-                    ? t(placeholderPreview.error)
-                    : placeholderPreview.text}
-                </code>
+              <div className="eff-target-summary" data-testid="eff-target-summary">
+                {placeholderSummary ? (
+                  <>
+                    <strong>
+                      {t('将发送到 {hosts} 台主机的 {targets} 个终端。', {
+                        hosts: placeholderSummary.hostCount,
+                        targets: placeholderSummary.targetCount
+                      })}
+                    </strong>
+                    <div className="eff-target-list" data-testid="eff-target-list">
+                      {placeholderSummary.labels.join('　')}
+                    </div>
+                  </>
+                ) : (
+                  <span className="eff-target-missing">{t('当前没有已连接的终端，连接后才能发送。')}</span>
+                )}
               </div>
-              {syncTargetCount > 1 && (
-                <div className="eff-sync-hint">
-                  {t('同步输入已开启：将发送到 {count} 个终端', { count: syncTargetCount })}
+              {placeholderStale && (
+                <div className="send-preview-stale" role="alert" data-testid="eff-send-stale">
+                  {t('原确认已失效：{reason}。请取消并重新选择。', { reason: placeholderStale })}
                 </div>
               )}
+              {placeholderAnalysis && (
+                <ul className="send-preview-warnings eff-send-warnings" role="alert">
+                  {(placeholderAction.execute || placeholderAnalysis.trailingNewline) && (
+                    <li>{t('内容末尾有换行，粘贴后可能立即执行。')}</li>
+                  )}
+                  {placeholderAnalysis.hasNewline && !placeholderAnalysis.trailingNewline && (
+                    <li>{t('内容包含换行，可能分多行执行。')}</li>
+                  )}
+                  {placeholderAnalysis.hasAbnormalControls && (
+                    <li>{t('内容包含控制字符，发送后可能触发终端动作。')}</li>
+                  )}
+                  {placeholderAnalysis.oversized && (
+                    <li>
+                      {t('内容超过 5 KiB（{bytes} 字节），请确认内容。', {
+                        bytes: placeholderAnalysis.bytes
+                      })}
+                    </li>
+                  )}
+                  {placeholderAnalysis.sensitive && (
+                    <li>{t('内容可能包含敏感信息；预览仅在本机暂存，不写入历史、审计正文或发送给模型。')}</li>
+                  )}
+                </ul>
+              )}
+              <div className="eff-preview-box">
+                <div className="eff-preview-label">
+                  <span>{t('最终命令预览')}</span>
+                  {placeholderAnalysis?.sensitive && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => setPlaceholderExpanded((v) => !v)}
+                    >
+                      {placeholderExpanded ? t('折叠内容') : t('显示内容')}
+                    </button>
+                  )}
+                </div>
+                {placeholderAnalysis?.sensitive && !placeholderExpanded ? (
+                  <div className="send-preview-collapsed">
+                    <span>{t('敏感内容已折叠')}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => setPlaceholderExpanded(true)}
+                    >
+                      {t('显示内容')}
+                    </button>
+                  </div>
+                ) : (
+                  <code className="eff-preview-command">
+                    {placeholderPreview.error
+                      ? t(placeholderPreview.error)
+                      : placeholderPreview.text}
+                  </code>
+                )}
+              </div>
               <div className="modal-actions">
                 <button
                   type="button"
@@ -610,12 +707,20 @@ export function EfficiencyPanel({
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={Boolean(placeholderPreview.error)}
+                  data-testid="eff-placeholder-send"
+                  disabled={
+                    Boolean(placeholderPreview.error) ||
+                    !placeholderAction.snapshot ||
+                    Boolean(placeholderStale)
+                  }
                   onClick={() => {
                     if (!placeholderPreview.text) return
-                    if (onSend(placeholderPreview.text, placeholderAction.execute)) {
-                      setPlaceholderAction(null)
-                    }
+                    const ok = onSend(placeholderPreview.text, placeholderAction.execute, {
+                      snapshot: placeholderAction.snapshot ?? undefined,
+                      previewed: Boolean(placeholderAction.snapshot),
+                      origin: 'template'
+                    })
+                    if (ok) setPlaceholderAction(null)
                   }}
                 >
                   {placeholderAction.execute ? t('发送并回车') : t('填入终端')}

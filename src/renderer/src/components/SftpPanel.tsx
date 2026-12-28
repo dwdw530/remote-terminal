@@ -29,7 +29,7 @@ interface SftpPanelProps {
   preferredSessionId: string | null
   /** Sessions whose only restored pane is still waiting for a manual connect. */
   pendingOnlySessionIds?: string[]
-  menuTarget?: { id: string } | null
+  menuTarget?: { id: string; path?: string } | null
   /** Latest terminal cwd reported via OSC 7, keyed by SSH session ID. */
   remoteCwdBySession?: Record<string, string>
   onClose: () => void
@@ -730,6 +730,21 @@ export function SftpPanel({
     }
     void loadRemote(undefined, sessionId)
   }, [sessionId, loadRemote, pendingOnlySet])
+
+  // Manual handling entry: open a specific remote file in the editor once per request.
+  const lastPathTargetRef = useRef<{ id: string; path?: string } | null>(null)
+  useEffect(() => {
+    if (!menuTarget || !menuTarget.path) return
+    if (menuTarget === lastPathTargetRef.current) return
+    if (!sshSessions.some((s) => s.id === menuTarget.id)) return
+    lastPathTargetRef.current = menuTarget
+    setSessionId(menuTarget.id)
+    setEditorPath(menuTarget.path)
+    const dir = menuTarget.path.includes('/')
+      ? menuTarget.path.slice(0, menuTarget.path.lastIndexOf('/')) || '/'
+      : '/'
+    void loadRemote(dir, menuTarget.id)
+  }, [menuTarget, sshSessions, loadRemote])
 
   // Follow the terminal's current directory reported through OSC 7.
   const followedCwd = sessionId && remoteCwdBySession ? remoteCwdBySession[sessionId] : undefined

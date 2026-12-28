@@ -211,6 +211,7 @@ function createRunner(options = {}) {
     createFetch: options.createFetch,
     getMonitorSnapshot: options.getMonitorSnapshot,
     getSessionNetworkContext: options.getSessionNetworkContext,
+    readWriteTarget: options.readWriteTarget,
     getLanguage: options.getLanguage ?? (() => 'zh'),
     translate: options.translate ?? ((message) => message)
   })
@@ -2149,4 +2150,316 @@ test('list_port_forwards is low risk, allowed in analyzeOnly and formats live st
   assert.match(toolMessage.content, /当前会话“app-01”端口转发规则（2 条）/)
   assert.match(toolMessage.content, /状态：active/)
   assert.ok(db.auditRows.some((r) => r.toolName === 'list_port_forwards' && r.approval === 'auto'))
+})
+
+/* ------------------------------------------------------------------ */
+/* Write preview and pre-submit baseline re-check                     */
+/* ------------------------------------------------------------------ */
+
+function networkContextFor(sessionId = 's1') {
+  return {
+    sessionId,
+    sessionName: 'Prod',
+    host: '10.0.0.5',
+    port: 22,
+    username: 'deploy',
+    jumpChain: ['Prod'],
+    proxyType: 'none',
+    proxyHost: '',
+    proxyPort: 0,
+    portForwards: []
+  }
+}
+
+test('write_file preview shows local diff and keeps original out of model/audit', async () => {
+  const pool = new FakePool()
+  pool.setConnection('s1', 1)
+  const existing = Buffer.from('OLD-SECRET-LINE\nbeta\n', 'utf8')
+  const readCalls = []
+  const { runner, events, executeCalls, chatCalls, appendedMessages, db } = createRunner({
+    pool,
+    getSessionNetworkContext: () => networkContextFor('s1'),
+    readWriteTarget: async (sessionId, path, options) => {
+      readCalls.push({ sessionId, path, options })
+      return { exists: true, isFile: true, size: existing.length, mtime: 111, bytes: existing }
+    },
+    responses: [
+      {
+        content: '',
+        toolCalls: [
+          toolCall('w1', 'write_file', {
+            path: '/srv/app.txt',
+            content: 'replacement\nbeta\n',
+            encoding: 'utf8'
+          })
+        ],
+        finishReason: 'tool_calls'
+      },
+      { content: 'done', toolCalls: [], finishReason: 'stop' }
+    ]
+  })
+  const snap = runner.start({ providerId: 'p1', sessionId: 's1', prompt: 'write app', analyzeOnly: false })
+  await waitFor(() => events.some((e) => e.type === 'approval_request'), 'write approval')
+  const request = events.find((e) => e.type === 'approval_request').request
+  const preview = request.writePreview
+  assert.ok(preview)
+  assert.equal(preview.kind, 'overwrite')
+  assert.equal(preview.canOverwrite, true)
+  assert.equal(preview.host, '10.0.0.5')
+  assert.equal(preview.sessionName, 'Prod')
+  assert.equal(preview.path, '/srv/app.txt')
+  assert.equal(preview.encoding, 'utf8')
+  assert.equal(preview.eol, 'lf')
+  assert.equal(preview.currentEncoding, 'utf8')
+  assert.equal(preview.currentEol, 'lf')
+  assert.equal(preview.additions, 1)
+  assert.equal(preview.deletions, 1)
+  assert.ok(preview.lines.some((l) => l.type === 'remove' && l.text === 'OLD-SECRET-LINE'))
+  assert.ok(preview.lines.some((l) => l.type === 'add' && l.text === 'replacement'))
+  assert.equal(readCalls.length, 1)
+  assert.equal(readCalls[0].path, '/srv/app.txt')
+  assert.equal(readCalls[0].options.allowContent, true)
+  // The original content stays local: never in summary, audit, model messages or history.
+  assert.equal(request.summary.includes('OLD-SECRET-LINE'), false)
+  assert.equal(JSON.stringify(db.auditRows).includes('OLD-SECRET-LINE'), false)
+  assert.equal(JSON.stringify(chatCalls).includes('OLD-SECRET-LINE'), false)
+  assert.equal(JSON.stringify(appendedMessages).includes('OLD-SECRET-LINE'), false)
+
+  assert.equal(
+    runner.resolveApproval({ requestId: request.requestId, decision: 'approved', argsHash: request.argsHash }),
+    true
+  )
+  await waitFor(() => runner.getRun(snap.runId)?.status === 'completed', 'write completion')
+  assert.equal(executeCalls.length, 1)
+  assert.equal(executeCalls[0].name, 'write_file')
+  const baseline = executeCalls[0].ctx.writeBaseline
+  assert.ok(baseline)
+  assert.equal(baseline.path, '/srv/app.txt')
+  assert.equal(baseline.exists, true)
+  assert.equal(baseline.size, existing.length)
+  assert.match(baseline.digest, /^[0-9a-f]{64}$/)
+  assert.equal(JSON.stringify(chatCalls[1].messages).includes('OLD-SECRET-LINE'), false)
+})
+
+test('write_file overwrite rejection performs zero writes', async () => {
+  const pool = new FakePool()
+  pool.setConnection('s1', 1)
+  const existing = Buffer.from('old\n', 'utf8')
+  const { runner, events, executeCalls, db } = createRunner({
+    pool,
+    readWriteTarget: async () => ({ exists: true, isFile: true, size: existing.length, mtime: 1, bytes: existing }),
+    responses: [
+      {
+        content: '',
+        toolCalls: [toolCall('w1', 'write_file', { path: '/tmp/file.txt', content: 'new\n' })],
+        finishReason: 'tool_calls'
+      },
+      { content: 'done', toolCalls: [], finishReason: 'stop' }
+    ]
+  })
+  const snap = runner.start({ providerId: 'p1', sessionId: 's1', prompt: 'write file', analyzeOnly: false })
+  await waitFor(() => events.some((e) => e.type === 'approval_request'), 'write approval')
+  const request = events.find((e) => e.type === 'approval_request').request
+  assert.equal(request.writePreview.kind, 'overwrite')
+  assert.equal(runner.resolveApproval({ requestId: request.requestId, decision: 'rejected' }), true)
+  await waitFor(() => runner.getRun(snap.runId)?.status === 'completed', 'write rejected completion')
+  assert.equal(executeCalls.length, 0)
+  assert.ok(db.auditRows.some((r) => r.toolName === 'write_file' && r.approval === 'rejected'))
+})
+
+test('write_file approval is invalidated when remote file changes while pending', async () => {
+  const pool = new FakePool()
+  pool.setConnection('s1', 1)
+  let current = Buffer.from('one\n', 'utf8')
+  const { runner, events, executeCalls, db } = createRunner({
+    pool,
+    readWriteTarget: async () => ({ exists: true, isFile: true, size: current.length, mtime: 1, bytes: current }),
+    responses: [
+      {
+        content: '',
+        toolCalls: [toolCall('w1', 'write_file', { path: '/tmp/file.txt', content: 'two\n' })],
+        finishReason: 'tool_calls'
+      },
+      { content: 'done', toolCalls: [], finishReason: 'stop' }
+    ]
+  })
+  const snap = runner.start({ providerId: 'p1', sessionId: 's1', prompt: 'write file', analyzeOnly: false })
+  await waitFor(() => events.some((e) => e.type === 'approval_request'), 'write approval')
+  const request = events.find((e) => e.type === 'approval_request').request
+  assert.equal(request.writePreview.kind, 'overwrite')
+  // The remote file changes while the approval is pending.
+  current = Buffer.from('one changed\n', 'utf8')
+  assert.equal(
+    runner.resolveApproval({ requestId: request.requestId, decision: 'approved', argsHash: request.argsHash }),
+    true
+  )
+  await waitFor(
+    () =>
+      events.some(
+        (e) =>
+          e.type === 'tool_update' &&
+          e.call.status === 'cancelled' &&
+          e.call.error?.includes('提交前已变化')
+      ),
+    'stale write cancellation'
+  )
+  assert.equal(executeCalls.length, 0)
+  assert.ok(db.auditRows.some((r) => r.toolName === 'write_file' && r.approval === 'approved' && r.summary.includes('取消执行')))
+  await waitFor(() => runner.getRun(snap.runId)?.status === 'completed', 'stale write run completion')
+})
+
+test('blocked write preview cannot be approved directly and never executes', async () => {
+  const pool = new FakePool()
+  pool.setConnection('s1', 1)
+  const readOptions = []
+  const { runner, events, executeCalls } = createRunner({
+    pool,
+    readWriteTarget: async (sessionId, path, options) => {
+      readOptions.push(options)
+      return { exists: true, isFile: true, size: 10, mtime: 1 }
+    },
+    responses: [
+      {
+        content: '',
+        toolCalls: [toolCall('w1', 'write_file', { path: '/etc/passwd', content: 'replacement\n' })],
+        finishReason: 'tool_calls'
+      },
+      { content: 'done', toolCalls: [], finishReason: 'stop' }
+    ]
+  })
+  const snap = runner.start({ providerId: 'p1', sessionId: 's1', prompt: 'write passwd', analyzeOnly: false })
+  await waitFor(() => events.some((e) => e.type === 'approval_request'), 'write approval')
+  const request = events.find((e) => e.type === 'approval_request').request
+  assert.equal(request.writePreview.kind, 'blocked')
+  assert.equal(request.writePreview.blockedReason, 'sensitive')
+  assert.equal(request.writePreview.canOverwrite, false)
+  assert.equal(request.writePreview.lines.length, 0)
+  assert.equal(request.sensitive, true)
+  assert.ok(readOptions.every((o) => o && o.allowContent === false))
+  assert.throws(
+    () =>
+      runner.resolveApproval({
+        requestId: request.requestId,
+        decision: 'approved',
+        argsHash: request.argsHash,
+        sensitiveConfirmed: true
+      }),
+    /已阻止从预览直接覆盖/
+  )
+  assert.equal(executeCalls.length, 0)
+  // Rejecting still works and finishes the run.
+  assert.equal(runner.resolveApproval({ requestId: request.requestId, decision: 'rejected' }), true)
+  await waitFor(() => runner.getRun(snap.runId)?.status === 'completed', 'blocked write run completion')
+  assert.equal(executeCalls.length, 0)
+})
+
+test('write_file new file preview reflects final GBK encoding and create baseline', async () => {
+  const pool = new FakePool()
+  pool.setConnection('s1', 1)
+  const { runner, events, executeCalls } = createRunner({
+    pool,
+    readWriteTarget: async () => ({ exists: false }),
+    responses: [
+      {
+        content: '',
+        toolCalls: [
+          toolCall('w1', 'write_file', { path: '/tmp/new.txt', content: '中文😀\n', encoding: 'gbk' })
+        ],
+        finishReason: 'tool_calls'
+      },
+      { content: 'done', toolCalls: [], finishReason: 'stop' }
+    ]
+  })
+  const snap = runner.start({ providerId: 'p1', sessionId: 's1', prompt: 'create file', analyzeOnly: false })
+  await waitFor(() => events.some((e) => e.type === 'approval_request'), 'write approval')
+  const request = events.find((e) => e.type === 'approval_request').request
+  const preview = request.writePreview
+  assert.equal(preview.kind, 'create')
+  assert.equal(preview.encoding, 'gbk')
+  assert.equal(preview.eol, 'lf')
+  assert.equal(preview.proposedText, '中文?\n')
+  assert.equal(preview.canOverwrite, true)
+  assert.equal(preview.additions, 1)
+  assert.equal(
+    runner.resolveApproval({ requestId: request.requestId, decision: 'approved', argsHash: request.argsHash }),
+    true
+  )
+  await waitFor(() => runner.getRun(snap.runId)?.status === 'completed', 'create completion')
+  assert.equal(executeCalls.length, 1)
+  assert.equal(executeCalls[0].ctx.writeBaseline.exists, false)
+})
+
+test('unreadable write target is blocked with manual handling and zero execution', async () => {
+  const pool = new FakePool()
+  pool.setConnection('s1', 1)
+  const { runner, events, executeCalls } = createRunner({
+    pool,
+    readWriteTarget: async () => {
+      throw new Error('sftp read failed')
+    },
+    responses: [
+      {
+        content: '',
+        toolCalls: [toolCall('w1', 'write_file', { path: '/tmp/file.txt', content: 'new\n' })],
+        finishReason: 'tool_calls'
+      },
+      { content: 'done', toolCalls: [], finishReason: 'stop' }
+    ]
+  })
+  const snap = runner.start({ providerId: 'p1', sessionId: 's1', prompt: 'write file', analyzeOnly: false })
+  await waitFor(() => events.some((e) => e.type === 'approval_request'), 'write approval')
+  const request = events.find((e) => e.type === 'approval_request').request
+  assert.equal(request.writePreview.kind, 'blocked')
+  assert.equal(request.writePreview.blockedReason, 'unreadable')
+  assert.equal(request.writePreview.canOverwrite, false)
+  assert.throws(
+    () =>
+      runner.resolveApproval({
+        requestId: request.requestId,
+        decision: 'approved',
+        argsHash: request.argsHash
+      }),
+    /已阻止从预览直接覆盖/
+  )
+  assert.equal(executeCalls.length, 0)
+  assert.equal(runner.resolveApproval({ requestId: request.requestId, decision: 'rejected' }), true)
+  await waitFor(() => runner.getRun(snap.runId)?.status === 'completed', 'unreadable run completion')
+  assert.equal(executeCalls.length, 0)
+})
+
+test('write_file preview approval is cancelled when connection generation changes', async () => {
+  const pool = new FakePool()
+  pool.setConnection('s1', 1)
+  const { runner, events, executeCalls } = createRunner({
+    pool,
+    readWriteTarget: async () => ({ exists: false }),
+    responses: [
+      {
+        content: '',
+        toolCalls: [toolCall('w1', 'write_file', { path: '/tmp/file.txt', content: 'new\n' })],
+        finishReason: 'tool_calls'
+      },
+      { content: 'done', toolCalls: [], finishReason: 'stop' }
+    ]
+  })
+  const snap = runner.start({ providerId: 'p1', sessionId: 's1', prompt: 'write file', analyzeOnly: false })
+  await waitFor(() => events.some((e) => e.type === 'approval_request'), 'write approval')
+  const request = events.find((e) => e.type === 'approval_request').request
+  pool.setConnection('s1', 2)
+  assert.equal(
+    runner.resolveApproval({ requestId: request.requestId, decision: 'approved', argsHash: request.argsHash }),
+    true
+  )
+  await waitFor(
+    () =>
+      events.some(
+        (e) =>
+          e.type === 'tool_update' &&
+          e.call.status === 'cancelled' &&
+          e.call.error?.includes('SSH 连接状态已变更')
+      ),
+    'reconnect write cancellation'
+  )
+  assert.equal(executeCalls.length, 0)
+  await waitFor(() => runner.getRun(snap.runId)?.status === 'completed', 'reconnect run completion')
 })

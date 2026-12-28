@@ -27,6 +27,8 @@ import type {
   ConnectionState,
   ExecInput,
   ExecResult,
+  CloseImpactGuard,
+  CloseImpactInput,
   HostkeyRequest,
   McpConfigInput,
   McpGrantInput,
@@ -79,6 +81,7 @@ import type {
   TerminalResizeInput,
   TerminalWriteInput,
   TransferItem,
+  UiStateInput,
   UpdateInstallGuard,
   UpdateStateSnapshot
 } from '@shared/types'
@@ -148,6 +151,10 @@ const api = {
   app: {
     meta: (): Promise<Result<{ name: string; version: string; platform: string }>> =>
       ipcRenderer.invoke(IPC.appMeta),
+    setUiState: (input: UiStateInput): Promise<Result<boolean>> =>
+      ipcRenderer.invoke(IPC.appSetUiState, input),
+    getCloseImpact: (input: CloseImpactInput): Promise<Result<CloseImpactGuard>> =>
+      ipcRenderer.invoke(IPC.appGetCloseImpact, input),
     onMenuAction: (listener: (action: string) => void): (() => void) =>
       subscribe<string>(IPC_EVENTS.menuAction, listener)
   },

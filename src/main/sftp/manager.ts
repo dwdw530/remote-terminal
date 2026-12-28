@@ -762,11 +762,13 @@ export class SftpManager extends EventEmitter {
     }
   }
 
-  /** Number of queued or running SFTP transfer items. */
-  activeTransferCount(): number {
+  /** Number of queued or running SFTP transfer items, optionally limited to some sessions. */
+  activeTransferCount(sessionIds?: readonly string[]): number {
     let count = 0
     for (const transfer of this.transfers.values()) {
-      if (transfer.item.state === 'queued' || transfer.item.state === 'running') count += 1
+      if (transfer.item.state !== 'queued' && transfer.item.state !== 'running') continue
+      if (sessionIds && !sessionIds.includes(transfer.item.sessionId)) continue
+      count += 1
     }
     return count
   }

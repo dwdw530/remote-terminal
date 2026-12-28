@@ -550,6 +550,16 @@ export class SshPool extends EventEmitter {
     return count
   }
 
+  /** Number of in-flight standalone exec tasks, optionally limited to some sessions. */
+  activeExecCount(sessionIds?: readonly string[]): number {
+    let count = 0
+    for (const active of this.activeExecs.values()) {
+      if (sessionIds && !sessionIds.includes(active.sessionId)) continue
+      count += 1
+    }
+    return count
+  }
+
   async exec(input: ExecInput): Promise<ExecResult> {
     if (!input.sessionId) throw new Error('缺少会话 ID')
     if (typeof input.command !== 'string' || !input.command.trim()) throw new Error('命令不能为空')

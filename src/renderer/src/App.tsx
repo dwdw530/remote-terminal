@@ -15,7 +15,8 @@ import type {
   SshStateEvent,
   TerminalCwdEvent,
   UpdateInstallGuard,
-  UpdateStateSnapshot
+  UpdateStateSnapshot,
+  CloseImpactGuard
 } from '@shared/types'
 import {
   getFavoriteSessions,
@@ -23,6 +24,14 @@ import {
   groupPathNames
 } from '@shared/sessionOrg'
 import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance'
+import {
+  analyzeSendText,
+  shouldPreviewSend,
+  summarizeSendTargets,
+  type SendSnapshot,
+  type SendTargetSnapshot
+} from '@shared/sendGuard'
+import { collectExitRisks } from '@shared/exitRisk'
 import { TerminalFontSizeCoordinator } from './terminal/fontSizeCoordinator'
 import {
   TERMINAL_FONT_WHEEL_MAX,
@@ -92,6 +101,19 @@ import {
   resolveSyncTargets,
   type SyncInputState
 } from '@shared/syncInput'
+import { SendPreviewModal, type SendPreviewState } from './components/SendPreviewModal'
+import {
+  CloseConfirmModal,
+  type CloseConfirmTarget,
+  type CloseOutputTarget
+} from './components/CloseConfirmModal'
+import {
+  QuickFindModal,
+  type QuickFindActionEntry,
+  type QuickFindPaneEntry,
+  type QuickFindSessionEntry
+} from './components/QuickFindModal'
+import { APP_ACTIONS, HOME_ACTIONS, actionLabel } from './workspace/appActions'
 import { setLanguage, t, useLanguage } from './i18n'
 
 function nextId(prefix: string): string {
@@ -110,15 +132,27 @@ function formatUpdateBytes(bytes: number): string {
   return `${value >= 100 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`
 }
 
-const HOME_SHORTCUTS: ReadonlyArray<{ keys: string; label: string }> = [
-  { keys: 'Ctrl+Shift+D', label: '左右分屏' },
-  { keys: 'Ctrl+Shift+E', label: '上下分屏' },
-  { keys: 'Ctrl+Shift+F', label: '终端搜索' },
-  { keys: 'Ctrl+Shift+A', label: 'AI 诊断' },
-  { keys: 'Ctrl+Shift+C / V', label: '复制与粘贴' },
-  { keys: 'Ctrl+Tab', label: '切换标签' },
-  { keys: 'Ctrl+Shift+W', label: '关闭当前窗格' }
-]
+function exitRiskLabel(item: { key: string; count?: number }): string {
+  const count = item.count ?? 0
+  switch (item.key) {
+    case 'ssh':
+      return t('活跃 SSH 连接：{count}', { count })
+    case 'sftp':
+      return t('进行中的 SFTP 传输：{count}', { count })
+    case 'exec':
+      return t('运行中的 Exec 任务：{count}', { count })
+    case 'portForward':
+      return t('运行中的端口转发：{count}', { count })
+    case 'ai':
+      return t('运行中的 AI 任务：{count}', { count })
+    case 'pendingApproval':
+      return t('待审批的 AI 操作：{count}', { count })
+    case 'dirtyEditor':
+      return t('未保存的远程文件编辑')
+    default:
+      return ''
+  }
+}
 
 function HomeSessionIcon({ type }: { type: SessionType }): React.JSX.Element {
   return (
@@ -209,7 +243,7 @@ function HomeSessionCard({
 }
 
 export default function App(): React.JSX.Element {
-  useLanguage()
+  const lang = useLanguage()
   const [sessions, setSessions] = useState<SessionRecord[]>([])
   const [groups, setGroups] = useState<SessionGroupRecord[]>([])
   const [groupsLoaded, setGroupsLoaded] = useState(false)
@@ -263,7 +297,7 @@ export default function App(): React.JSX.Element {
     action: 'sftp' | 'monitor'
   } | null>(null)
   const [panelTarget, setPanelTarget] = useState<{
-    sftp?: { id: string } | null
+    sftp?: { id: string; path?: string } | null
     monitor?: { id: string } | null
     portForward?: { id: string; key: string } | null
   }>({})
@@ -310,6 +344,23 @@ export default function App(): React.JSX.Element {
     customPaneIds: []
   })
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false)
+  const [sendPreview, setSendPreview] = useState<SendPreviewState | null>(null)
+  const sendPreviewRef = useRef<SendPreviewState | null>(null)
+  sendPreviewRef.current = sendPreview
+  const sendPreviewSeqRef = useRef(0)
+  const sendReturnFocusRef = useRef<HTMLElement | null>(null)
+  const [closeConfirm, setCloseConfirm] = useState<{
+    kind: 'pane' | 'tab'
+    tabId: string
+    paneIds: string[]
+  } | null>(null)
+  const closeConfirmRef = useRef(closeConfirm)
+  closeConfirmRef.current = closeConfirm
+  const closeReturnFocusRef = useRef<HTMLElement | null>(null)
+  const [closeImpact, setCloseImpact] = useState<CloseImpactGuard | null>(null)
+  const [quickFindOpen, setQuickFindOpen] = useState(false)
+  const quickFindOpenRef = useRef(quickFindOpen)
+  quickFindOpenRef.current = quickFindOpen
   const [draftPrompt, setDraftPrompt] = useState<{
     id: number
     sessionId: string
@@ -336,6 +387,7 @@ export default function App(): React.JSX.Element {
   const noticeTimerRef = useRef<number | null>(null)
   const syncControlRef = useRef<HTMLDivElement | null>(null)
   const pfStatusRef = useRef<Map<string, PortForwardStatus>>(new Map())
+  const focusLossHandlerRef = useRef<(() => void) | null>(null)
   const sessionLoadSeqRef = useRef(0)
   const groupLoadSeqRef = useRef(0)
   const rdpBusyRef = useRef<Set<string>>(new Set())
@@ -496,6 +548,12 @@ export default function App(): React.JSX.Element {
       )
     })
     const offMenu = window.remoteApi.app.onMenuAction((action) => {
+      if (
+        action !== 'focus-loss' &&
+        (sendPreviewRef.current || closeConfirmRef.current || quickFindOpenRef.current)
+      ) {
+        return
+      }
       if (action === 'new-session') {
         setEditingSession(null)
         setCopySource(null)
@@ -508,6 +566,10 @@ export default function App(): React.JSX.Element {
       } else if (action === 'check-updates') {
         setSettingsOpen(true)
         void runUpdateCheck()
+      } else if (action === 'quick-find') {
+        if (!sendPreviewRef.current && !closeConfirmRef.current) setQuickFindOpen(true)
+      } else if (action === 'focus-loss') {
+        focusLossHandlerRef.current?.()
       }
     })
 
@@ -530,6 +592,11 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     terminalRegistry.applySnapshot(appearance)
   }, [appearance])
+
+  // Keep the main-process exit/update guard aware of renderer-only unsaved edits.
+  useEffect(() => {
+    void window.remoteApi.app.setUiState({ dirtyRemoteEditor })
+  }, [dirtyRemoteEditor])
 
   // Restore the saved SSH workspace exactly once, after both the settings and
   // the session list have loaded successfully. Restored panes stay pending and
@@ -822,39 +889,294 @@ export default function App(): React.JSX.Element {
     }
   }, [syncPopoverOpen])
 
-  const sendToActiveOrSynced = useCallback(
-    (text: string, execute: boolean): boolean => {
-      const sourcePaneId = activeTab?.activePaneId
-      if (!sourcePaneId) {
-        showNotice(t('请先打开并连接终端'), 'error')
-        return false
-      }
-      if (!connectedPaneIds.includes(sourcePaneId)) {
-        showNotice(t('当前窗格未连接，无法发送命令'), 'error')
-        return false
-      }
-      const targets = resolveDispatchTargets(
+  const captureSendSnapshot = useCallback(
+    (sourcePaneId: string): SendSnapshot | null => {
+      const sourceMeta = panes[sourcePaneId]
+      if (!sourceMeta) return null
+      const sourceSnap = paneSnapshots[sourcePaneId]
+      if (!sourceSnap || sourceSnap.status !== 'connected' || !sourceSnap.terminalId) return null
+      const targetIds = resolveDispatchTargets(
         sourcePaneId,
         syncState,
         activeTabPaneIds,
         connectedPaneIds
       )
-      const payload = execute ? `${text}\r` : text
-      let sent = 0
-      for (const target of targets) {
-        if (terminalRegistry.sendRaw(target, payload)) sent += 1
+      const targets: SendTargetSnapshot[] = []
+      for (const paneId of targetIds) {
+        const meta = panes[paneId]
+        const snap = paneSnapshots[paneId]
+        if (!meta || !snap || snap.status !== 'connected' || !snap.terminalId) continue
+        let tabId = ''
+        let tabTitle = ''
+        let paneNumber = 1
+        for (const tab of tabs) {
+          const ids = collectPaneIds(tab.root)
+          const idx = ids.indexOf(paneId)
+          if (idx >= 0) {
+            tabId = tab.tabId
+            tabTitle = sessionMap.get(tab.activePaneId)?.name ?? tab.title
+            paneNumber = idx + 1
+            break
+          }
+        }
+        const session = sessionMap.get(meta.sessionId)
+        targets.push({
+          paneId,
+          sessionId: meta.sessionId,
+          sessionName: session?.name ?? meta.title,
+          tabId,
+          tabTitle,
+          paneNumber,
+          terminalId: snap.terminalId,
+          status: snap.status
+        })
       }
-      if (sent === 0) {
+      if (targets.length === 0) return null
+      return {
+        sourcePaneId,
+        sourceTerminalId: sourceSnap.terminalId,
+        targets,
+        syncEnabled: syncState.enabled,
+        syncMode: syncState.mode,
+        capturedAt: Date.now()
+      }
+    },
+    [panes, paneSnapshots, tabs, sessionMap, syncState, activeTabPaneIds, connectedPaneIds]
+  )
+
+  const describeSendSnapshot = useCallback((snapshot: SendSnapshot) => {
+    const summary = summarizeSendTargets(snapshot.targets)
+    const labels = snapshot.targets.map(
+      (target) => `${target.sessionName} · ${t('窗格 {n}', { n: target.paneNumber })}`
+    )
+    const source = snapshot.targets.find((target) => target.paneId === snapshot.sourcePaneId)
+    return {
+      targetCount: summary.targetCount,
+      hostCount: summary.hostCount,
+      labels,
+      sourceLabel: source
+        ? `${source.sessionName} · ${t('窗格 {n}', { n: source.paneNumber })}`
+        : ''
+    }
+  }, [])
+
+  const performSend = useCallback(
+    (
+      targets: SendTargetSnapshot[],
+      text: string,
+      execute: boolean,
+      fromPreview: boolean
+    ): boolean => {
+      if (targets.length === 0) {
         showNotice(t('发送失败：没有可用的已连接终端'), 'error')
         return false
       }
-      terminalRegistry.get(sourcePaneId)?.focus()
-      if (sent > 1) {
-        showNotice(t('同步输入已开启：已发送到 {count} 个终端', { count: sent }))
+      let sent = 0
+      const failures: string[] = []
+      for (const target of targets) {
+        const label = `${target.sessionName} · ${t('窗格 {n}', { n: target.paneNumber })}`
+        const instance = terminalRegistry.get(target.paneId)
+        if (!instance) {
+          failures.push(`${label}（${t('窗格已关闭')}）`)
+          continue
+        }
+        const snap = instance.getSnapshot()
+        if (snap.status !== 'connected' || !snap.terminalId) {
+          failures.push(
+            `${label}（${snap.status === 'connecting' ? t('正在连接') : t('已断开')}）`
+          )
+          continue
+        }
+        if (snap.terminalId !== target.terminalId) {
+          failures.push(`${label}（${t('连接已重建')}）`)
+          continue
+        }
+        let ok = true
+        if (execute) {
+          if (text) ok = instance.sendPasteText(text)
+          if (ok) ok = instance.sendRaw('\r')
+        } else if (text) {
+          ok = instance.sendPasteText(text)
+        }
+        if (ok) sent += 1
+        else failures.push(`${label}（${t('发送失败')}）`)
       }
+      if (sent > 0) {
+        if (fromPreview) {
+          if (failures.length === 0) {
+            showNotice(t('已发送到 {count} 个终端（不代表远端已执行成功）', { count: sent }))
+          } else {
+            showNotice(
+              t('已发送 {sent}/{total}：{failed} 未发送', {
+                sent,
+                total: targets.length,
+                failed: failures.join('；')
+              }),
+              'error'
+            )
+          }
+        } else if (failures.length > 0) {
+          showNotice(t('部分发送失败：{failed}', { failed: failures.join('；') }), 'error')
+        }
+        return true
+      }
+      showNotice(t('发送失败：{failed}', { failed: failures.join('；') }), 'error')
+      return false
+    },
+    [showNotice]
+  )
+
+  const requestSend = useCallback(
+    (
+      sourcePaneId: string,
+      text: string,
+      execute: boolean,
+      origin: string,
+      options?: { snapshot?: SendSnapshot; previewed?: boolean }
+    ): boolean => {
+      const snapshot = options?.snapshot ?? captureSendSnapshot(sourcePaneId)
+      if (!snapshot || snapshot.targets.length === 0) {
+        showNotice(t('当前窗格未连接，无法发送命令'), 'error')
+        return false
+      }
+      if (options?.previewed) {
+        return performSend(snapshot.targets, text, execute, true)
+      }
+      const analysis = analyzeSendText(text)
+      const needsPreview = shouldPreviewSend({
+        text,
+        targetCount: snapshot.targets.length,
+        execute
+      })
+      if (!needsPreview) {
+        return performSend(snapshot.targets, text, execute, false)
+      }
+      sendReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+      sendPreviewSeqRef.current += 1
+      setSendPreview({
+        id: sendPreviewSeqRef.current,
+        snapshot,
+        text,
+        execute,
+        origin,
+        sensitiveCollapsed: analysis.sensitive
+      })
       return true
     },
-    [activeTab, activeTabPaneIds, connectedPaneIds, showNotice, syncState]
+    [captureSendSnapshot, performSend, showNotice]
+  )
+
+  const handlePasteClipboard = useCallback(
+    async (sourcePaneId: string): Promise<void> => {
+      const snapshot = captureSendSnapshot(sourcePaneId)
+      if (!snapshot) {
+        showNotice(t('当前窗格未连接，无法粘贴'), 'error')
+        return
+      }
+      let text = ''
+      try {
+        text = await navigator.clipboard.readText()
+      } catch {
+        return
+      }
+      if (!text) return
+      requestSend(sourcePaneId, text, false, 'paste', { snapshot })
+    },
+    [captureSendSnapshot, requestSend, showNotice]
+  )
+
+  const handlePasteText = useCallback(
+    (sourcePaneId: string, text: string): void => {
+      const snapshot = captureSendSnapshot(sourcePaneId)
+      if (!snapshot) {
+        showNotice(t('当前窗格未连接，无法粘贴'), 'error')
+        return
+      }
+      requestSend(sourcePaneId, text, false, 'paste', { snapshot })
+    },
+    [captureSendSnapshot, requestSend, showNotice]
+  )
+
+  const sendSnapshotStaleReason = useCallback(
+    (snapshot: SendSnapshot): string | null => {
+      for (const target of snapshot.targets) {
+        const instance = terminalRegistry.get(target.paneId)
+        if (!instance) return t('目标窗格已关闭')
+        const snap = instance.getSnapshot()
+        if (snap.status !== 'connected' || !snap.terminalId) return t('目标终端已断开')
+        if (snap.terminalId !== target.terminalId) return t('目标终端已重连')
+      }
+      const sourceTab = tabs.find((tab) =>
+        collectPaneIds(tab.root).includes(snapshot.sourcePaneId)
+      )
+      const sourceTabPaneIds = sourceTab ? collectPaneIds(sourceTab.root) : []
+      const currentIds = resolveDispatchTargets(
+        snapshot.sourcePaneId,
+        syncState,
+        sourceTabPaneIds,
+        connectedPaneIds
+      )
+      const capturedIds = snapshot.targets.map((target) => target.paneId)
+      const sameSet =
+        currentIds.length === capturedIds.length &&
+        currentIds.every((id) => capturedIds.includes(id))
+      if (!sameSet) return t('发送目标已变化')
+      return null
+    },
+    [paneSnapshots, panes, tabs, syncState, connectedPaneIds]
+  )
+
+  const sendPreviewStaleReason = useMemo(
+    () => (sendPreview ? sendSnapshotStaleReason(sendPreview.snapshot) : null),
+    [sendPreview, sendSnapshotStaleReason]
+  )
+
+  const closeSendPreview = useCallback(() => {
+    const preview = sendPreviewRef.current
+    setSendPreview(null)
+    const previous = sendReturnFocusRef.current
+    sendReturnFocusRef.current = null
+    if (!preview) return
+    requestAnimationFrame(() => {
+      if (previous && previous.isConnected) previous.focus()
+      else terminalRegistry.get(preview.snapshot.sourcePaneId)?.focus()
+    })
+  }, [])
+
+  const handleConfirmSend = useCallback(
+    (choice: { scope: 'all' | 'source'; text: string; execute: boolean }): void => {
+      const preview = sendPreviewRef.current
+      if (!preview) return
+      if (sendPreviewStaleReason) {
+        showNotice(t('原确认已失效，请重新选择发送目标'), 'error')
+        return
+      }
+      const targets =
+        choice.scope === 'source'
+          ? preview.snapshot.targets.filter(
+              (target) => target.paneId === preview.snapshot.sourcePaneId
+            )
+          : preview.snapshot.targets
+      const ok = performSend(targets, choice.text, choice.execute, true)
+      if (!ok) return
+      if (
+        choice.scope === 'source' &&
+        preview.snapshot.syncEnabled &&
+        preview.snapshot.targets.length > 1
+      ) {
+        showNotice(
+          t('本次仅发送到来源窗格；同步输入仍开启，后续键入将发送到 {count} 个终端', {
+            count: activeDispatchTargetCount
+          })
+        )
+      }
+      closeSendPreview()
+      requestAnimationFrame(() => {
+        terminalRegistry.get(preview.snapshot.sourcePaneId)?.focus()
+      })
+    },
+    [activeDispatchTargetCount, closeSendPreview, performSend, sendPreviewStaleReason, showNotice]
   )
 
   const handleLaunchRdp = useCallback(
@@ -1066,6 +1388,168 @@ export default function App(): React.JSX.Element {
       return nextTabs
     })
   }, [])
+
+  const closeConfirmView = useMemo(() => {
+    if (!closeConfirm) return null
+    const activeTargets: CloseConfirmTarget[] = []
+    const outputTargets: CloseOutputTarget[] = []
+    const sessionIds = new Set<string>()
+    for (const paneId of closeConfirm.paneIds) {
+      const meta = panes[paneId]
+      if (!meta) continue
+      sessionIds.add(meta.sessionId)
+      if (paneId in pendingConnectPaneIds) continue
+      const snap = paneSnapshots[paneId]
+      if (!snap) continue
+      const session = sessionMap.get(meta.sessionId)
+      const sessionName = session?.name ?? meta.title
+      let tabTitle = ''
+      let paneNumber = 1
+      for (const tab of tabs) {
+        const ids = collectPaneIds(tab.root)
+        const idx = ids.indexOf(paneId)
+        if (idx >= 0) {
+          tabTitle = sessionMap.get(tab.activePaneId)?.name ?? tab.title
+          paneNumber = idx + 1
+          break
+        }
+      }
+      const label = `${sessionName} · ${t('窗格 {n}', { n: paneNumber })}`
+      if (snap.status === 'connected' || snap.status === 'connecting') {
+        activeTargets.push({
+          paneId,
+          sessionId: meta.sessionId,
+          label,
+          tabTitle,
+          status: snap.status
+        })
+      } else if ((snap.status === 'disconnected' || snap.status === 'error') && snap.hasOutput) {
+        outputTargets.push({ paneId, label })
+      }
+    }
+    return { activeTargets, outputTargets, sessionIds: [...sessionIds] }
+  }, [closeConfirm, panes, paneSnapshots, pendingConnectPaneIds, sessionMap, tabs])
+
+  const closeConfirmSessionKey = closeConfirmView ? closeConfirmView.sessionIds.join(',') : ''
+
+  const closeCloseConfirm = useCallback(() => {
+    setCloseConfirm(null)
+    setCloseImpact(null)
+    const previous = closeReturnFocusRef.current
+    closeReturnFocusRef.current = null
+    requestAnimationFrame(() => {
+      if (previous && previous.isConnected) previous.focus()
+    })
+  }, [])
+
+  const requestClosePane = useCallback(
+    (tabId: string, paneId: string): void => {
+      if (paneId in pendingConnectPaneIds) {
+        handleClosePane(tabId, paneId)
+        return
+      }
+      const meta = panes[paneId]
+      if (!meta) return
+      const snap = paneSnapshots[paneId]
+      const isActive = Boolean(snap && (snap.status === 'connected' || snap.status === 'connecting'))
+      const outputOnly = Boolean(
+        snap &&
+          (snap.status === 'disconnected' || snap.status === 'error') &&
+          snap.hasOutput
+      )
+      if (!isActive && !outputOnly) {
+        handleClosePane(tabId, paneId)
+        return
+      }
+      closeReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setCloseImpact(null)
+      setCloseConfirm({ kind: 'pane', tabId, paneIds: [paneId] })
+    },
+    [handleClosePane, paneSnapshots, panes, pendingConnectPaneIds]
+  )
+
+  const requestCloseTab = useCallback(
+    (tabId: string): void => {
+      const tab = tabs.find((item) => item.tabId === tabId)
+      if (!tab) return
+      const ids = collectPaneIds(tab.root)
+      let risk = false
+      for (const id of ids) {
+        if (id in pendingConnectPaneIds) continue
+        const snap = paneSnapshots[id]
+        if (!snap) continue
+        if (snap.status === 'connected' || snap.status === 'connecting') {
+          risk = true
+          break
+        }
+        if ((snap.status === 'disconnected' || snap.status === 'error') && snap.hasOutput) {
+          risk = true
+          break
+        }
+      }
+      if (!risk) {
+        handleCloseTab(tabId)
+        return
+      }
+      closeReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setCloseImpact(null)
+      setCloseConfirm({ kind: 'tab', tabId, paneIds: ids })
+    },
+    [handleCloseTab, paneSnapshots, pendingConnectPaneIds, tabs]
+  )
+
+  useEffect(() => {
+    if (!closeConfirm || !closeConfirmView) return
+    if (closeConfirmView.activeTargets.length === 0 && closeConfirmView.outputTargets.length === 0) {
+      closeCloseConfirm()
+    }
+  }, [closeConfirm, closeConfirmView, closeCloseConfirm])
+
+  useEffect(() => {
+    if (!closeConfirm) return
+    let cancelled = false
+    const sessionIds = closeConfirmSessionKey ? closeConfirmSessionKey.split(',') : []
+    const fetchImpact = (): void => {
+      void window.remoteApi.app.getCloseImpact({ sessionIds }).then((res) => {
+        if (!cancelled && res.ok) setCloseImpact(res.data)
+      })
+    }
+    fetchImpact()
+    const timer = window.setInterval(fetchImpact, 500)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [closeConfirm, closeConfirmSessionKey])
+
+  const handleConfirmClose = useCallback((): void => {
+    const confirm = closeConfirmRef.current
+    if (!confirm) return
+    setCloseConfirm(null)
+    setCloseImpact(null)
+    if (confirm.kind === 'pane') handleClosePane(confirm.tabId, confirm.paneIds[0])
+    else handleCloseTab(confirm.tabId)
+  }, [handleClosePane, handleCloseTab])
+
+  const handleCopyAndClose = useCallback(async (): Promise<void> => {
+    if (!closeConfirmView) return
+    const parts: string[] = []
+    for (const target of closeConfirmView.outputTargets) {
+      const instance = terminalRegistry.get(target.paneId)
+      const text = instance?.getBufferText() ?? ''
+      if (text) parts.push(`── ${target.label} ──\n${text}`)
+    }
+    try {
+      await navigator.clipboard.writeText(parts.join('\n\n'))
+    } catch {
+      showNotice(t('复制失败，请手动复制'), 'error')
+      return
+    }
+    showNotice(t('已复制窗格内容并关闭'))
+    handleConfirmClose()
+  }, [closeConfirmView, handleConfirmClose, showNotice])
 
   const handleResizeSplit = useCallback((tabId: string, splitId: string, ratio: number) => {
     setTabs((prev) =>
@@ -1679,6 +2163,291 @@ export default function App(): React.JSX.Element {
     setModalOpen(true)
   }, [])
 
+  const openQuickFind = useCallback(() => setQuickFindOpen(true), [])
+
+  const loadQuickCommands = useCallback(async () => {
+    const res = await window.remoteApi.efficiency.listQuickCommands()
+    if (!res.ok) {
+      showNotice(res.error, 'error')
+      return []
+    }
+    return res.data
+  }, [showNotice])
+
+  const quickFindPanes = useMemo<QuickFindPaneEntry[]>(() => {
+    const list: QuickFindPaneEntry[] = []
+    for (const tab of tabs) {
+      const ids = collectPaneIds(tab.root)
+      ids.forEach((paneId, index) => {
+        const meta = panes[paneId]
+        if (!meta) return
+        const session = sessionMap.get(meta.sessionId)
+        if (!session) return
+        const snap = paneSnapshots[paneId]
+        const tabTitle = sessionMap.get(tab.activePaneId)?.name ?? tab.title
+        list.push({
+          tabId: tab.tabId,
+          paneId,
+          session,
+          groupPath: session.groupId ? groupPathNames(groups, session.groupId).join(' / ') : '',
+          tabTitle,
+          paneNumber: index + 1,
+          status: paneId in pendingConnectPaneIds ? 'pending' : (snap?.status ?? 'idle')
+        })
+      })
+    }
+    return list
+  }, [tabs, panes, sessionMap, paneSnapshots, pendingConnectPaneIds, groups])
+
+  const openSessionIds = useMemo(
+    () => new Set(Object.values(panes).map((meta) => meta.sessionId)),
+    [panes]
+  )
+  const quickFindSessions = useMemo<QuickFindSessionEntry[]>(
+    () =>
+      sessions
+        .filter((session) => !openSessionIds.has(session.id))
+        .map((session) => ({
+          session,
+          groupPath: session.groupId ? groupPathNames(groups, session.groupId).join(' / ') : ''
+        })),
+    [sessions, openSessionIds, groups]
+  )
+
+  const quickFindActions = useMemo<QuickFindActionEntry[]>(() => {
+    const terminalRequired = new Set([
+      'split-horizontal',
+      'split-vertical',
+      'terminal-search',
+      'ai-diagnose',
+      'close-pane',
+      'copy-paste'
+    ])
+    return APP_ACTIONS.map((action) => {
+      let disabledReason: string | null = null
+      if (terminalRequired.has(action.id) && (!activeTab || !activePaneMeta)) {
+        disabledReason = t('需要已打开的终端窗格')
+      } else if (
+        action.id === 'terminal-search' &&
+        (!activePaneSnap || activePaneSnap.status !== 'connected')
+      ) {
+        disabledReason = t('当前窗格未连接')
+      } else if (action.id === 'switch-tab' && tabs.length <= 1) {
+        disabledReason = t('当前只有一个标签')
+      }
+      return { action, disabledReason }
+    })
+  }, [activeTab, activePaneMeta, activePaneSnap, tabs.length, lang])
+
+  const activeSendSummary = useMemo(() => {
+    const sourcePaneId = activeTab?.activePaneId
+    if (!sourcePaneId) return null
+    const snapshot = captureSendSnapshot(sourcePaneId)
+    if (!snapshot) return null
+    const described = describeSendSnapshot(snapshot)
+    return {
+      targetCount: described.targetCount,
+      hostCount: described.hostCount,
+      labels: described.labels
+    }
+  }, [activeTab, captureSendSnapshot, describeSendSnapshot])
+
+  const runQuickFindAction = useCallback(
+    (actionId: string): void => {
+      switch (actionId) {
+        case 'split-horizontal':
+          if (activeTab) handleSplitPane(activeTab.tabId, activeTab.activePaneId, 'horizontal')
+          break
+        case 'split-vertical':
+          if (activeTab) handleSplitPane(activeTab.tabId, activeTab.activePaneId, 'vertical')
+          break
+        case 'terminal-search':
+          if (activeTab) setSearchOpenPaneId(activeTab.activePaneId)
+          break
+        case 'ai-diagnose':
+          if (activePaneMeta) {
+            handleAiDiagnose(
+              activePaneMeta.sessionId,
+              terminalRegistry.get(activePaneMeta.paneId)?.term.getSelection() || null
+            )
+          }
+          break
+        case 'copy-paste':
+          if (activePaneMeta) {
+            const instance = terminalRegistry.get(activePaneMeta.paneId)
+            if (instance && instance.copySelection()) {
+              showNotice(t('已复制选中内容'))
+            } else {
+              void handlePasteClipboard(activePaneMeta.paneId)
+            }
+          }
+          break
+        case 'switch-tab':
+          if (tabs.length > 1) {
+            const idx = tabs.findIndex((item) => item.tabId === activeTabId)
+            const next = tabs[(idx + 1) % tabs.length]
+            if (next) setActiveTabId(next.tabId)
+          }
+          break
+        case 'close-pane':
+          if (activeTab) requestClosePane(activeTab.tabId, activeTab.activePaneId)
+          break
+        case 'quick-find':
+          setQuickFindOpen(true)
+          break
+        case 'new-session':
+          openNewSession(null)
+          break
+        case 'settings':
+          setSettingsTab('general')
+          setSettingsOpen(true)
+          break
+        case 'sync-input':
+          setSyncPopoverOpen(true)
+          break
+        case 'quick-commands':
+          setPendingAction(null)
+          setEfficiencyOpen(true)
+          setSftpOpen(false)
+          setMonitorOpen(false)
+          setPortForwardOpen(false)
+          setExecDrawerOpen(false)
+          break
+        case 'sftp':
+          setPendingAction(null)
+          setPanelTarget((prev) => ({ ...prev, sftp: null }))
+          setSftpOpen(true)
+          setEfficiencyOpen(false)
+          setPortForwardOpen(false)
+          break
+        case 'monitor':
+          setPendingAction(null)
+          setPanelTarget((prev) => ({ ...prev, monitor: null }))
+          setMonitorOpen(true)
+          setEfficiencyOpen(false)
+          setPortForwardOpen(false)
+          break
+        case 'port-forward':
+          setPendingAction(null)
+          setPanelTarget((prev) => ({ ...prev, portForward: null }))
+          setPortForwardOpen(true)
+          setEfficiencyOpen(false)
+          setSftpOpen(false)
+          setMonitorOpen(false)
+          setExecDrawerOpen(false)
+          break
+        case 'agent':
+          setDraftPrompt(null)
+          applyPanelsOpen(sidebarOpen, true)
+          break
+        case 'exec':
+          setExecDrawerOpen(true)
+          setEfficiencyOpen(false)
+          setPortForwardOpen(false)
+          break
+        default:
+          break
+      }
+    },
+    [
+      activePaneMeta,
+      activeTab,
+      activeTabId,
+      applyPanelsOpen,
+      handleAiDiagnose,
+      handlePasteClipboard,
+      handleSplitPane,
+      openNewSession,
+      requestClosePane,
+      showNotice,
+      sidebarOpen,
+      tabs
+    ]
+  )
+
+  const handleQuickFindSend = useCallback(
+    (text: string, execute: boolean): boolean => {
+      const sourcePaneId = activeTab?.activePaneId
+      if (!sourcePaneId) {
+        showNotice(t('请先打开并连接终端'), 'error')
+        return false
+      }
+      return requestSend(sourcePaneId, text, execute, 'quick-command')
+    },
+    [activeTab, requestSend, showNotice]
+  )
+
+  const handleEfficiencySend = useCallback(
+    (
+      text: string,
+      execute: boolean,
+      options?: { snapshot?: SendSnapshot; previewed?: boolean; origin?: string }
+    ): boolean => {
+      const sourcePaneId = options?.snapshot?.sourcePaneId ?? activeTab?.activePaneId
+      if (!sourcePaneId) {
+        showNotice(t('请先打开并连接终端'), 'error')
+        return false
+      }
+      return requestSend(sourcePaneId, text, execute, options?.origin ?? 'quick-command', {
+        snapshot: options?.snapshot,
+        previewed: options?.previewed
+      })
+    },
+    [activeTab, requestSend, showNotice]
+  )
+
+  const handleFocusLoss = useCallback((): void => {
+    void window.remoteApi.updateGetInstallGuard().then((res) => {
+      if (!res.ok) return
+      const guard = res.data
+      if (guard.dirtyRemoteEditor) {
+        setPendingAction(null)
+        setSftpOpen(true)
+        setEfficiencyOpen(false)
+        setPortForwardOpen(false)
+        return
+      }
+      if (guard.pendingApprovalCount > 0 || guard.activeAiRunCount > 0) {
+        setDraftPrompt(null)
+        applyPanelsOpen(sidebarOpenRef.current, true)
+        return
+      }
+      if (guard.activeExecCount > 0) {
+        setExecDrawerOpen(true)
+        setEfficiencyOpen(false)
+        setPortForwardOpen(false)
+        return
+      }
+      if (guard.activePortForwardCount > 0) {
+        setPendingAction(null)
+        setPanelTarget((prev) => ({ ...prev, portForward: null }))
+        setPortForwardOpen(true)
+        setEfficiencyOpen(false)
+        setSftpOpen(false)
+        setMonitorOpen(false)
+        setExecDrawerOpen(false)
+        return
+      }
+      if (guard.activeSftpTransferCount > 0) {
+        setPendingAction(null)
+        setSftpOpen(true)
+        setEfficiencyOpen(false)
+        setPortForwardOpen(false)
+      }
+    })
+  }, [applyPanelsOpen])
+
+  focusLossHandlerRef.current = handleFocusLoss
+
+  const openSftpForAgentPath = useCallback((sessionId: string, filePath: string): void => {
+    setPanelTarget((prev) => ({ ...prev, sftp: { id: sessionId, path: filePath } }))
+    setSftpOpen(true)
+    setEfficiencyOpen(false)
+    setPortForwardOpen(false)
+    setMonitorOpen(false)
+    setExecDrawerOpen(false)
+  }, [])
+
   const updateSetting = useCallback(
     async (
       patch: Partial<AppSettings>
@@ -1757,14 +2526,12 @@ export default function App(): React.JSX.Element {
         showNotice(res.error, 'error')
         return
       }
-      const guard = res.data
-      const hasActive =
-        guard.activeSshCount > 0 ||
-        guard.activeSftpTransferCount > 0 ||
-        guard.activeAiRunCount > 0 ||
-        dirtyRemoteEditor
-      if (hasActive) {
-        setInstallConfirm({ guard, dirtyEditor: dirtyRemoteEditor })
+      const guard = {
+        ...res.data,
+        dirtyRemoteEditor: res.data.dirtyRemoteEditor || dirtyRemoteEditor
+      }
+      if (collectExitRisks(guard).length > 0) {
+        setInstallConfirm({ guard, dirtyEditor: guard.dirtyRemoteEditor })
         return
       }
       await performInstallUpdate()
@@ -1774,6 +2541,13 @@ export default function App(): React.JSX.Element {
   }, [dirtyRemoteEditor, performInstallUpdate, showNotice])
 
   const currentHostkey = hostkeyQueue[0] ?? null
+  const installRisks = installConfirm
+    ? collectExitRisks({
+        ...installConfirm.guard,
+        dirtyRemoteEditor:
+          installConfirm.guard.dirtyRemoteEditor || installConfirm.dirtyEditor
+      })
+    : []
 
   async function handleConfirmHostkey(accept: boolean): Promise<void> {
     if (!currentHostkey) return
@@ -1785,6 +2559,9 @@ export default function App(): React.JSX.Element {
   // Global keyboard shortcuts for workspace navigation.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.isComposing) return
+      // Dialogs own their keyboard handling and must block background shortcuts.
+      if (sendPreviewRef.current || closeConfirmRef.current || quickFindOpenRef.current) return
       if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === 'Tab' && tabs.length > 1) {
         e.preventDefault()
         const idx = tabs.findIndex((t) => t.tabId === activeTabId)
@@ -1795,12 +2572,17 @@ export default function App(): React.JSX.Element {
       }
       if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'KeyW' && activeTab) {
         e.preventDefault()
-        handleClosePane(activeTab.tabId, activeTab.activePaneId)
+        requestClosePane(activeTab.tabId, activeTab.activePaneId)
+        return
+      }
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'KeyP') {
+        e.preventDefault()
+        setQuickFindOpen(true)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [tabs, activeTabId, activeTab, handleClosePane])
+  }, [tabs, activeTabId, activeTab, requestClosePane])
 
   const updateAvailableVersion = updateState?.availableVersion ?? null
   const ignoredUpdate = Boolean(
@@ -1914,7 +2696,7 @@ export default function App(): React.JSX.Element {
                   className={`tab-item ${isCurrent ? 'is-active' : ''}`}
                   onClick={() => setActiveTabId(tab.tabId)}
                   onAuxClick={(e) => {
-                    if (e.button === 1) handleCloseTab(tab.tabId)
+                    if (e.button === 1) requestCloseTab(tab.tabId)
                   }}
                 >
                   <span className={`status-dot status-${dotStatus}`} />
@@ -1928,7 +2710,7 @@ export default function App(): React.JSX.Element {
                     title={t('关闭标签')}
                     onClick={(e) => {
                       e.stopPropagation()
-                      handleCloseTab(tab.tabId)
+                      requestCloseTab(tab.tabId)
                     }}
                   >
                     ×
@@ -2139,6 +2921,15 @@ export default function App(): React.JSX.Element {
               onClick={() => openNewSession(null)}
             >
               {t('+ 会话')}
+            </button>
+            <button
+              type="button"
+              className="toolbar-btn"
+              onClick={openQuickFind}
+              title={t('快速查找 (Ctrl+Shift+P)')}
+              data-testid="toolbar-quick-find"
+            >
+              {t('快速查找')}
             </button>
             <button
               type="button"
@@ -2358,10 +3149,10 @@ export default function App(): React.JSX.Element {
                 <section className="home-shortcuts" aria-label={t('常用快捷键')}>
                   <h2 className="home-shortcuts-title">{t('常用快捷键')}</h2>
                   <div className="shortcut-grid mono">
-                    {HOME_SHORTCUTS.map((item) => (
-                      <div className="shortcut-item" key={item.keys}>
+                    {HOME_ACTIONS.map((item) => (
+                      <div className="shortcut-item" key={item.id}>
                         <kbd>{item.keys}</kbd>
-                        <span className="shortcut-label">{t(item.label)}</span>
+                        <span className="shortcut-label">{actionLabel(item, lang)}</span>
                       </div>
                     ))}
                   </div>
@@ -2406,11 +3197,14 @@ export default function App(): React.JSX.Element {
                             })
                           }}
                           onSplit={(dir) => handleSplitPane(tab.tabId, paneId, dir)}
-                          onClose={() => handleClosePane(tab.tabId, paneId)}
+                          onClose={() => requestClosePane(tab.tabId, paneId)}
                           onSnapshot={handlePaneSnapshot}
                           onNotice={(text) => showNotice(text, 'info')}
                           onAiDiagnose={(selected) => handleAiDiagnose(meta.sessionId, selected)}
                           onAdjustTerminalFontSize={handleTerminalFontWheel}
+                          onPasteClipboard={handlePasteClipboard}
+                          onPasteText={handlePasteText}
+                          onQuickFind={openQuickFind}
                           isSyncTarget={syncTargets.includes(paneId)}
                         />
                       )
@@ -2486,7 +3280,12 @@ export default function App(): React.JSX.Element {
             sessions={sessions}
             activeSessionId={activePaneMeta?.sessionId ?? null}
             syncTargetCount={activeDispatchTargetCount}
-            onSend={sendToActiveOrSynced}
+            onSend={handleEfficiencySend}
+            captureSendSnapshot={() =>
+              activeTab ? captureSendSnapshot(activeTab.activePaneId) : null
+            }
+            describeSendTargets={describeSendSnapshot}
+            sendSnapshotStaleReason={sendSnapshotStaleReason}
             onClose={() => setEfficiencyOpen(false)}
             onNotice={showNotice}
           />
@@ -2575,8 +3374,11 @@ export default function App(): React.JSX.Element {
             saveHistoryEnabled={settings.aiSaveHistory}
             draftPrompt={draftPrompt}
             onFillTerminal={(code) => {
-              sendToActiveOrSynced(code, false)
+              const sourcePaneId = activeTab?.activePaneId
+              if (sourcePaneId) requestSend(sourcePaneId, code, false, 'agent')
+              else showNotice(t('请先打开并连接终端'), 'error')
             }}
+            onOpenSftpPath={openSftpForAgentPath}
             onClose={() => applyPanelsOpen(sidebarOpen, false)}
             onNotice={showNotice}
           />
@@ -2710,6 +3512,25 @@ export default function App(): React.JSX.Element {
                   </label>
                   <div className="update-hint">
                     {t('只在本机记住布局。重新打开后，点击各窗格的「连接此窗格」才会连接。')}
+                  </div>
+                </div>
+                <div className="update-section">
+                  <div className="update-section-head">
+                    <span className="update-section-title">{t('快速查找')}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    data-testid="settings-quick-find"
+                    onClick={() => {
+                      setSettingsOpen(false)
+                      setQuickFindOpen(true)
+                    }}
+                  >
+                    {t('打开快速查找 (Ctrl+Shift+P)')}
+                  </button>
+                  <div className="update-hint">
+                    {t('搜索已打开窗格、已保存会话、操作与快捷键；查找不会连接主机或执行命令。')}
                   </div>
                 </div>
                 <div className="update-section">
@@ -3001,24 +3822,11 @@ export default function App(): React.JSX.Element {
             <div className="update-confirm-body">
               <p className="update-confirm-lead">{t('重启更新将断开以下进行中的任务：')}</p>
               <ul className="update-confirm-list">
-                {installConfirm.guard.activeSshCount > 0 && (
-                  <li>
-                    {t('活跃 SSH 连接：{count}', { count: installConfirm.guard.activeSshCount })}
+                {installRisks.map((item) => (
+                  <li key={item.key} data-install-risk={item.key}>
+                    {exitRiskLabel(item)}
                   </li>
-                )}
-                {installConfirm.guard.activeSftpTransferCount > 0 && (
-                  <li>
-                    {t('进行中的 SFTP 传输：{count}', {
-                      count: installConfirm.guard.activeSftpTransferCount
-                    })}
-                  </li>
-                )}
-                {installConfirm.guard.activeAiRunCount > 0 && (
-                  <li>
-                    {t('运行中的 AI 任务：{count}', { count: installConfirm.guard.activeAiRunCount })}
-                  </li>
-                )}
-                {installConfirm.dirtyEditor && <li>{t('未保存的远程文件编辑')}</li>}
+                ))}
               </ul>
               <p className="update-confirm-warn">{t('重启安装会中断以上任务，是否继续？')}</p>
             </div>
@@ -3029,6 +3837,17 @@ export default function App(): React.JSX.Element {
                 onClick={() => setInstallConfirm(null)}
               >
                 {t('取消')}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                data-testid="install-confirm-return"
+                onClick={() => {
+                  setInstallConfirm(null)
+                  handleFocusLoss()
+                }}
+              >
+                {t('返回处理')}
               </button>
               <button
                 type="button"
@@ -3098,6 +3917,40 @@ export default function App(): React.JSX.Element {
             </div>
           </div>
         </div>
+      )}
+      {sendPreview && (
+        <SendPreviewModal
+          preview={sendPreview}
+          staleReason={sendPreviewStaleReason}
+          onCancel={closeSendPreview}
+          onConfirm={handleConfirmSend}
+        />
+      )}
+      {closeConfirm && closeConfirmView && (
+        <CloseConfirmModal
+          kind={closeConfirm.kind}
+          activeTargets={closeConfirmView.activeTargets}
+          outputTargets={closeConfirmView.outputTargets}
+          impact={closeImpact}
+          onCancel={closeCloseConfirm}
+          onCopyAndClose={() => void handleCopyAndClose()}
+          onConfirm={handleConfirmClose}
+        />
+      )}
+      {quickFindOpen && (
+        <QuickFindModal
+          panes={quickFindPanes}
+          sessions={quickFindSessions}
+          actions={quickFindActions}
+          activeSendSummary={activeSendSummary}
+          loadCommands={loadQuickCommands}
+          onSwitchPane={(tabId, paneId) => activatePane(tabId, paneId)}
+          onOpenSession={(session) => void openSession(session)}
+          onRunAction={runQuickFindAction}
+          onSendCommand={handleQuickFindSend}
+          onNotice={showNotice}
+          onClose={() => setQuickFindOpen(false)}
+        />
       )}
     </div>
   )

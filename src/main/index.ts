@@ -38,6 +38,7 @@ import { MONITOR_PROBE_COMMAND } from './monitor/probe'
 import { terminalManager, terminalLogManager } from './ssh/shell'
 import { setEfficiencyDbProvider } from './efficiency/db'
 import { sftpConnection } from './sftp/connection'
+import { sftpManager } from './sftp/manager'
 import {
   agentRunner,
   recoverInterruptedRuns,
@@ -46,6 +47,11 @@ import {
 } from './ai/runtime'
 import { destroyTray, ensureTray, isQuitting, refreshTrayMenu, setQuitting } from './tray'
 import { applyAppMenu, refreshAppMenu } from './menu'
+import {
+  requestAppExit,
+  setExitGuardProvider,
+  setExitQuitHandler
+} from './exitGuard'
 import { AppearanceController } from './appearance'
 import { THEME_COLORS } from '@shared/appearanceTheme'
 import { pickAppearanceSettings } from '@shared/appearance'
@@ -174,7 +180,11 @@ function createWindow(): void {
     } catch {
       // Fall back to asking if settings cannot be loaded.
     }
-    if (closeAction === 'exit') return
+    if (closeAction === 'exit') {
+      event.preventDefault()
+      requestAppExit('window')
+      return
+    }
     if (closeAction === 'tray') {
       event.preventDefault()
       win.hide()
@@ -206,8 +216,7 @@ function createWindow(): void {
           }
         }
         if (result.response === 1) {
-          setQuitting(true)
-          app.quit()
+          requestAppExit('window')
         } else {
           win.hide()
           ensureTray()
@@ -360,6 +369,18 @@ if (!gotLock) {
         return response === 2 ? 'share' : response === 1 ? 'no-share' : 'cancel'
       },
       baseDir: () => join(app.getPath('temp'), 'remote-terminal-rdp')
+    })
+    setExitGuardProvider(() => ({
+      activeSshCount: sshPool.activeCount(),
+      activeSftpTransferCount: sftpManager.activeTransferCount(),
+      activeAiRunCount: agentRunner.activeRunCount(),
+      activeExecCount: sshPool.activeExecCount(),
+      activePortForwardCount: portForwardManager.activeCount(),
+      pendingApprovalCount: agentRunner.pendingApprovalCount()
+    }))
+    setExitQuitHandler(() => {
+      setQuitting(true)
+      app.quit()
     })
     registerIpc(
       updateController,

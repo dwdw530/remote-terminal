@@ -11,6 +11,8 @@ export const IPC = {
   sessionGroupMove: 'sessionGroup:move',
   rdpLaunch: 'rdp:launch',
   securityStatus: 'security:status',
+  appSetUiState: 'app:setUiState',
+  appGetCloseImpact: 'app:getCloseImpact',
   appMeta: 'app:meta',
   sshConnect: 'ssh:connect',
   sshDisconnect: 'ssh:disconnect',

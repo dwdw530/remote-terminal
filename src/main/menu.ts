@@ -1,6 +1,7 @@
 import { BrowserWindow, Menu, app, type MenuItemConstructorOptions } from 'electron'
 import { IPC_EVENTS } from '@shared/ipc'
 import { tr } from './i18n'
+import { requestAppExit } from './exitGuard'
 
 function sendAction(action: string): void {
   const win = BrowserWindow.getAllWindows()[0]
@@ -30,7 +31,7 @@ export function buildAppMenu(): Menu {
         { type: 'separator' },
         {
           label: tr('退出'),
-          role: 'quit'
+          click: () => requestAppExit('menu')
         }
       ]
     },
@@ -49,6 +50,12 @@ export function buildAppMenu(): Menu {
     {
       label: tr('视图'),
       submenu: [
+        {
+          label: tr('快速查找'),
+          accelerator: 'CmdOrCtrl+Shift+P',
+          click: () => sendAction('quick-find')
+        },
+        { type: 'separator' },
         { label: tr('重新加载'), role: 'reload' },
         { label: tr('强制重新加载'), role: 'forceReload' },
         { label: tr('开发者工具'), role: 'toggleDevTools' },

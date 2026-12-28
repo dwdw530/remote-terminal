@@ -23,6 +23,9 @@ interface TerminalPaneProps {
   onNotice?: (text: string) => void
   onAiDiagnose?: (selectedText: string | null) => void
   onAdjustTerminalFontSize?: (steps: number) => void
+  onPasteClipboard?: (paneId: string) => void
+  onPasteText?: (paneId: string, text: string) => void
+  onQuickFind?: () => void
   isSyncTarget?: boolean
 }
 
@@ -133,6 +136,9 @@ export function TerminalPane({
   onNotice,
   onAiDiagnose,
   onAdjustTerminalFontSize,
+  onPasteClipboard,
+  onPasteText,
+  onQuickFind,
   isSyncTarget = false
 }: TerminalPaneProps): React.JSX.Element {
   useLanguage()
@@ -153,7 +159,8 @@ export function TerminalPane({
           rows: 24,
           terminalId: null,
           searchResultIndex: -1,
-          searchResultCount: 0
+          searchResultCount: 0,
+          hasOutput: false
         }
   )
   const [logState, setLogState] = useState<TerminalLogState | null>(null)
@@ -171,10 +178,23 @@ export function TerminalPane({
       onSplitHorizontal: () => onSplit('horizontal'),
       onSplitVertical: () => onSplit('vertical'),
       onAiDiagnose: () => onAiDiagnose?.(instance.term.getSelection() || null),
-      onAdjustTerminalFontSize: (steps) => onAdjustTerminalFontSize?.(steps)
+      onAdjustTerminalFontSize: (steps) => onAdjustTerminalFontSize?.(steps),
+      onPasteClipboard: () => onPasteClipboard?.(paneId),
+      onPasteText: (text) => onPasteText?.(paneId, text),
+      onQuickFind: () => onQuickFind?.()
     })
     return () => instance.setHooks(null)
-  }, [instance, onToggleSearch, onSplit, onAiDiagnose, onAdjustTerminalFontSize])
+  }, [
+    instance,
+    paneId,
+    onToggleSearch,
+    onSplit,
+    onAiDiagnose,
+    onAdjustTerminalFontSize,
+    onPasteClipboard,
+    onPasteText,
+    onQuickFind
+  ])
 
   // Subscribe to snapshot updates.
   useEffect(() => {

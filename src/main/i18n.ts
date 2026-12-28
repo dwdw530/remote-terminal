@@ -7,6 +7,21 @@ import { getSettings } from './store/settings'
  * pattern rules for interpolated messages).
  */
 const EN: Record<string, string> = {
+  '快速查找': 'Quick find',
+  '退出确认': 'Confirm exit',
+  '退出将中断以下任务：': 'The following tasks will be interrupted on exit:',
+  '返回处理': 'Go back and handle',
+  '仍然退出': 'Exit anyway',
+  '退出后远端进程不一定停止，请确认。': 'Remote processes may keep running after exit; please confirm.',
+  '活跃 SSH 连接：{count}': 'Active SSH connections: {count}',
+  '进行中的 SFTP 传输：{count}': 'Active SFTP transfers: {count}',
+  '运行中的 Exec 任务：{count}': 'Running Exec tasks: {count}',
+  '运行中的端口转发：{count}': 'Active port forwards: {count}',
+  '运行中的 AI 任务：{count}': 'Running AI tasks: {count}',
+  '待审批的 AI 操作：{count}': 'Pending AI approvals: {count}',
+  '未保存的远程文件编辑': 'Unsaved remote file edits',
+  '无效的界面状态参数': 'Invalid UI state parameters',
+  '无效的关闭影响查询参数': 'Invalid close impact query parameters',
   '无效的 MCP 服务开关设置': 'Invalid MCP enable setting',
   'MCP 监听端口必须在 1024-65535 之间': 'MCP port must be between 1024 and 65535',
   '无效的 MCP 配置参数': 'Invalid MCP configuration parameters',
@@ -29,6 +44,17 @@ const EN: Record<string, string> = {
   '已关闭对话历史保存，无法继续该历史对话': 'History saving is off; cannot continue this historical conversation',
   '目标对话不存在或不属于当前主机，请重新选择': 'The target conversation does not exist or does not belong to the current host; select again',
   '无效的工作区恢复设置': 'Invalid workspace restore setting',
+  '无法可靠比较远端文件，已阻止从预览直接覆盖，请使用人工处理入口':
+    'Unable to reliably compare the remote file; direct overwrite from the preview is blocked. Use the manual handling entry.',
+  '敏感文件原文未读取，已阻止从预览直接覆盖，请使用人工处理入口':
+    'The original sensitive file was not read; direct overwrite from the preview is blocked. Use the manual handling entry.',
+  '远端写入目标已变化，已取消写入': 'The remote write target changed; write cancelled',
+  '远端文件在提交前已被删除，已取消写入': 'The remote file was deleted before submit; write cancelled',
+  '远端文件在提交前已出现，已取消写入': 'The remote file appeared before submit; write cancelled',
+  '远端文件在提交前已变化，已取消写入': 'The remote file changed before submit; write cancelled',
+  '远端文件状态无法确认，已取消写入': 'Unable to confirm the remote file state; write cancelled',
+  '审批已失效：远端文件在审批期间已变化，已取消写入':
+    'Approval expired: the remote file changed while awaiting approval; write cancelled',
   // AI provider / llm
   '请求已取消': 'Request cancelled',
   '连接成功，模型已响应': 'Connected: model responded',
@@ -751,6 +777,16 @@ export function tr(message: string): string {
   }
   return message
 }
+
+/** Translates a message and interpolates {param} placeholders. */
+export function trFormat(message: string, params: Record<string, string | number>): string {
+  let out = tr(message)
+  for (const [key, value] of Object.entries(params)) {
+    out = out.split(`{${key}}`).join(String(value))
+  }
+  return out
+}
+
 
 export function currentLanguage(): 'en' | 'zh' {
   try {

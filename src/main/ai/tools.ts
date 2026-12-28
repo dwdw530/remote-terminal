@@ -7,7 +7,8 @@ import { decodeTextBuffer, encodeText } from '../sftp/text'
 import { encodeCommandForCwd, isUnexpandedSftpPath, redactSensitive, resolveRemotePath } from './risk'
 import { formatMonitorSnapshot } from './monitorFormat'
 import { formatPortForwardList } from './networkContext'
-import { randomUUID } from 'crypto'
+import type { WritePreviewBaseline } from './writePreview'
+import { createHash, randomUUID } from 'crypto'
 
 export interface ToolContext {
   sessionId: string
@@ -22,6 +23,8 @@ export interface ToolContext {
   setCwd: (cwd: string) => void
   /** Connection generation the approval was bound to; tools reject any drift. */
   expectedConnectionId?: number
+  /** Baseline captured at preview time; write_file re-checks it right before writing. */
+  writeBaseline?: WritePreviewBaseline
   /** Last paginated tool output, keyed by page token (run-scoped). */
   pagination: Map<string, PaginatedOutput>
   /** Monitor snapshot provider injected by the main process. */
@@ -359,6 +362,23 @@ export async function executeTool(
         const existing = await statRemoteOptional(sftp, filePath)
         if (createOnly && existing) return fail('目标文件已存在')
         if (existing && !existing.isFile) return fail('只能写入普通文件')
+        // Pre-submit re-check: refuse to overwrite when the file changed after preview.
+        if (ctx.writeBaseline) {
+          const baseline = ctx.writeBaseline
+          if (baseline.path !== filePath) return fail('远端写入目标已变化，已取消写入')
+          if (baseline.exists) {
+            if (!existing) return fail('远端文件在提交前已被删除，已取消写入')
+            if (!existing.isFile) return fail('远端写入目标已变化，已取消写入')
+            if (existing.size !== baseline.size) return fail('远端文件在提交前已变化，已取消写入')
+            const currentBytes = await readRemoteFile(sftp, filePath, baseline.size + 1)
+            const digest = createHash('sha256').update(currentBytes).digest('hex')
+            if (currentBytes.length !== baseline.size || digest !== baseline.digest) {
+              return fail('远端文件在提交前已变化，已取消写入')
+            }
+          } else if (existing) {
+            return fail('远端文件在提交前已出现，已取消写入')
+          }
+        }
         // Normalize to LF so content round-trips consistently; encode GBK when asked.
         const normalized = content.replace(/\r\n/g, '\n')
         const data =

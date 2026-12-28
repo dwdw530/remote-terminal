@@ -1,6 +1,7 @@
-import { app, BrowserWindow, Menu, Tray, nativeImage } from 'electron'
+import { BrowserWindow, Menu, Tray, nativeImage } from 'electron'
 import { TRAY_ICON_DATA_URL } from './trayIcon'
 import { tr } from './i18n'
+import { requestAppExit } from './exitGuard'
 
 let tray: Tray | null = null
 let quitting = false
@@ -27,10 +28,7 @@ function buildTrayMenu(): Menu {
     { type: 'separator' },
     {
       label: tr('退出'),
-      click: () => {
-        quitting = true
-        app.quit()
-      }
+      click: () => requestAppExit('tray')
     }
   ])
 }

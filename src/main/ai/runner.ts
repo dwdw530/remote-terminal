@@ -17,6 +17,7 @@ import type {
   AiRunStatus,
   AiSendInput,
   AiToolCallInfo,
+  AiWritePreview,
   ExecInput,
   ExecResult,
   MonitorSnapshot,
@@ -34,6 +35,8 @@ import {
 import { getToolDefinition, TOOL_DEFINITIONS } from './toolDefs.ts'
 import { summarizeCallOutput } from './llm.ts'
 import { formatSessionNetworkContext } from './networkContext.ts'
+import { buildWritePreview, evaluateWriteBaseline } from './writePreview.ts'
+import type { WritePreviewBaseline, WriteTargetInspection } from './writePreview.ts'
 import type { ChatCompletionResult, ChatFunctionDef, ChatMessage, FetchLike } from './llm'
 import type { PaginatedOutput, ToolContext, ToolExecutionResult } from './tools'
 
@@ -123,6 +126,15 @@ export interface AgentRunnerDeps {
     refresh: boolean
   ) => Promise<MonitorSnapshot | null>
   getSessionNetworkContext?: (sessionId: string) => SessionNetworkContext | null
+  /**
+   * Reads the current remote write target for the local pre-write review and
+   * baseline re-check. `allowContent: false` must not read file contents.
+   */
+  readWriteTarget?: (
+    sessionId: string,
+    path: string,
+    options?: { allowContent?: boolean }
+  ) => Promise<WriteTargetInspection>
   translate?: (message: string) => string
   getLanguage?: () => 'en' | 'zh'
 }
@@ -517,6 +529,7 @@ export class AgentRunner extends EventEmitter {
       getMonitorSnapshot: inj.getMonitorSnapshot ?? prod?.getMonitorSnapshot,
       getSessionNetworkContext:
         inj.getSessionNetworkContext ?? prod?.getSessionNetworkContext,
+      readWriteTarget: inj.readWriteTarget ?? prod?.readWriteTarget,
       translate: inj.translate ?? prod?.translate ?? ((message) => message),
       getLanguage: inj.getLanguage ?? prod?.getLanguage ?? (() => 'zh')
     }
@@ -539,10 +552,22 @@ export class AgentRunner extends EventEmitter {
   }
 
   /** Number of AI runs currently in the running state. */
-  activeRunCount(): number {
+  activeRunCount(sessionIds?: readonly string[]): number {
     let count = 0
     for (const run of this.runs.values()) {
-      if (run.status === 'running') count += 1
+      if (run.status !== 'running') continue
+      if (sessionIds && !sessionIds.includes(run.sessionId)) continue
+      count += 1
+    }
+    return count
+  }
+
+  /** Number of AI tool approvals waiting for the user. */
+  pendingApprovalCount(sessionIds?: readonly string[]): number {
+    let count = 0
+    for (const pending of this.approvals.values()) {
+      if (sessionIds && !sessionIds.includes(pending.request.sessionId)) continue
+      count += 1
     }
     return count
   }
@@ -684,6 +709,14 @@ export class AgentRunner extends EventEmitter {
       // Approved decisions must carry a matching fingerprint; omitting it is not allowed.
       if (typeof input.argsHash !== 'string' || input.argsHash !== pending.request.argsHash) {
         throw new Error(this.tr('审批参数指纹不匹配，请重新确认'))
+      }
+      const preview = pending.request.writePreview
+      if (preview && !preview.canOverwrite) {
+        const message =
+          preview.blockedReason === 'sensitive'
+            ? '敏感文件原文未读取，已阻止从预览直接覆盖，请使用人工处理入口'
+            : '无法可靠比较远端文件，已阻止从预览直接覆盖，请使用人工处理入口'
+        throw new Error(this.tr(message))
       }
     } else if (input.argsHash !== undefined && input.argsHash !== pending.request.argsHash) {
       throw new Error(this.tr('审批参数指纹不匹配，请重新确认'))
@@ -1246,9 +1279,36 @@ export class AgentRunner extends EventEmitter {
       connectionId
     })
     let approvalDecision: AiApprovalDecision | 'rejected' = 'auto'
+    let writePreview: AiWritePreview | undefined
+    let writeBaseline: WritePreviewBaseline | undefined
 
     if (gate.needed) {
       patch({ status: 'awaiting_approval' })
+      if (call.name === 'write_file' && resolvedPath && deps.readWriteTarget) {
+        const sensitiveForPreview =
+          isSensitivePath(resolvedPath) || isSensitiveReadPath(resolvedPath)
+        let inspection: WriteTargetInspection
+        try {
+          inspection = await deps.readWriteTarget(run.sessionId, resolvedPath, {
+            allowContent: !sensitiveForPreview
+          })
+        } catch {
+          inspection = { exists: false, error: 'unreadable' }
+        }
+        const net = deps.getSessionNetworkContext?.(run.sessionId) ?? null
+        const built = buildWritePreview({
+          host: net?.host ?? '',
+          sessionName: net?.sessionName ?? '',
+          path: resolvedPath,
+          content: canonicalArgs.content,
+          encodingRaw: canonicalArgs.encoding,
+          createOnly: canonicalArgs.create_only === true,
+          sensitivePath: sensitiveForPreview,
+          inspection
+        })
+        writePreview = built.preview
+        if (built.baseline) writeBaseline = built.baseline
+      }
       const requestReason =
         sensitiveKind === 'write'
           ? '敏感路径写入需要用户二次确认'
@@ -1266,6 +1326,7 @@ export class AgentRunner extends EventEmitter {
         risk: merged.risk,
         reason: this.tr(requestReason),
         summary: this.buildApprovalSummary(call.name, canonicalArgs, resolvedPath, sensitiveKind),
+        writePreview,
         sensitive: sensitiveKind !== undefined,
         sensitiveKind,
         connectionId,
@@ -1317,6 +1378,28 @@ export class AgentRunner extends EventEmitter {
           return `工具执行失败：${error}`
         }
       }
+      // Pre-submit re-check: the remote file must still match the reviewed baseline.
+      if (call.name === 'write_file' && resolvedPath && writeBaseline && deps.readWriteTarget) {
+        const sensitiveForPreview =
+          isSensitivePath(resolvedPath) || isSensitiveReadPath(resolvedPath)
+        let inspection: WriteTargetInspection
+        try {
+          inspection = await deps.readWriteTarget(run.sessionId, resolvedPath, {
+            allowContent: !sensitiveForPreview
+          })
+        } catch {
+          inspection = { exists: false, error: 'unreadable' }
+        }
+        const verdict = evaluateWriteBaseline(writeBaseline, inspection, resolvedPath)
+        if (!verdict.ok) {
+          const reason = this.tr(
+            verdict.reason || '审批已失效：远端文件在审批期间已变化，已取消写入'
+          )
+          patch({ status: 'cancelled', approval: 'approved', error: reason, endedAt: Date.now() })
+          this.audit(run, call.name, auditCommand, merged.risk, 'approved', `取消执行：${reason}`)
+          return `工具执行失败：${reason}`
+        }
+      }
       approvalDecision = 'approved'
       patch({ approval: 'approved', status: 'running' })
     } else {
@@ -1363,6 +1446,8 @@ export class AgentRunner extends EventEmitter {
           run.cwd = cwd
         },
         pagination: run.pagination,
+        writeBaseline:
+          call.name === 'write_file' && writeBaseline ? writeBaseline : undefined,
         getMonitorSnapshot: deps.getMonitorSnapshot,
         getNetworkContext: deps.getSessionNetworkContext,
         getLanguage: deps.getLanguage

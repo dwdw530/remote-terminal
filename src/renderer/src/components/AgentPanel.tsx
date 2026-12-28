@@ -31,6 +31,7 @@ interface AgentPanelProps {
   saveHistoryEnabled?: boolean
   draftPrompt?: { id: number; sessionId: string; text: string } | null
   onFillTerminal?: (code: string) => void
+  onOpenSftpPath?: (sessionId: string, path: string) => void
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
 }
@@ -90,6 +91,39 @@ const approvalLabel: Record<string, string> = {
   policy: '策略拒绝',
   'mcp-readonly': 'MCP 只读',
   'mcp-denied': 'MCP 已拒'
+}
+
+function formatWriteEncoding(encoding: 'utf8' | 'gbk'): string {
+  return encoding === 'gbk' ? 'GBK' : 'UTF-8'
+}
+
+function formatWriteEol(eol: 'lf' | 'crlf'): string {
+  return eol === 'crlf' ? 'CRLF' : 'LF'
+}
+
+function blockedWriteReasonText(reason?: string): string {
+  switch (reason) {
+    case 'sensitive':
+      return t('原文件为敏感路径，未自动读取原文进行比较。请使用人工处理入口。')
+    case 'too_large':
+      return t('原文件过大，无法可靠比较。请使用人工处理入口。')
+    case 'binary':
+      return t('原文件可能是二进制内容，无法可靠比较。请使用人工处理入口。')
+    case 'symlink':
+      return t('目标是符号链接，无法可靠比较。请使用人工处理入口。')
+    case 'not_file':
+      return t('目标不是普通文件，无法可靠比较。请使用人工处理入口。')
+    case 'too_complex':
+      return t('差异过大，无法可靠展示完整变化。请使用人工处理入口。')
+    case 'create_only_exists':
+      return t('目标文件已存在（仅新建）。')
+    case 'invalid_encoding':
+      return t('无效的编码参数。')
+    case 'invalid_args':
+      return t('缺少文件内容。')
+    default:
+      return t('无法读取或可靠比较原文件，已阻止从预览直接覆盖。请使用人工处理入口。')
+  }
 }
 
 const PROVIDER_STORAGE_KEY = 'rt:ai:lastProviderBySession'
@@ -325,6 +359,7 @@ export function AgentPanel({
   saveHistoryEnabled = true,
   draftPrompt,
   onFillTerminal,
+  onOpenSftpPath,
   onClose,
   onNotice
 }: AgentPanelProps): React.JSX.Element {
@@ -2192,6 +2227,8 @@ export function AgentPanel({
           {(run?.pendingApproval || activeLive?.pendingApproval) && (() => {
             const req = run?.pendingApproval ?? activeLive?.pendingApproval
             if (!req) return null
+            const preview = req.writePreview
+            const previewBlocked = Boolean(preview && !preview.canOverwrite)
             return (
               <div className="agent-approval">
                 <div className="agent-approval-head">
@@ -2211,11 +2248,111 @@ export function AgentPanel({
                 <pre className="agent-approval-args mono">
                   {req.summary || JSON.stringify(req.arguments, null, 2)}
                 </pre>
+                {preview && (
+                  <div
+                    className="agent-write-preview"
+                    data-testid="write-preview"
+                    data-preview-kind={preview.kind}
+                    data-can-overwrite={preview.canOverwrite ? 'true' : 'false'}
+                  >
+                    <div className="write-preview-head">
+                      <strong>
+                        {preview.kind === 'create'
+                          ? t('新文件')
+                          : preview.kind === 'overwrite'
+                            ? t('覆盖已有文件')
+                            : t('无法自动比较')}
+                      </strong>
+                      {preview.kind === 'overwrite' && (
+                        <span className="write-preview-count">
+                          {t('新增 {added} 行，删除 {removed} 行', {
+                            added: preview.additions,
+                            removed: preview.deletions
+                          })}
+                        </span>
+                      )}
+                    </div>
+                    <div className="write-preview-meta" data-testid="write-preview-meta">
+                      <span>
+                        {t('主机')}：{preview.sessionName ? `${preview.sessionName} · ` : ''}
+                        {preview.host || '-'}
+                      </span>
+                      <span>
+                        {t('绝对路径')}：<span className="mono">{preview.path}</span>
+                      </span>
+                      <span>
+                        {t('编码')}：
+                        {preview.kind === 'overwrite' && preview.currentEncoding
+                          ? `${formatWriteEncoding(preview.currentEncoding)} → ${formatWriteEncoding(preview.encoding)}`
+                          : formatWriteEncoding(preview.encoding)}
+                      </span>
+                      <span>
+                        {t('换行')}：
+                        {preview.kind === 'overwrite' && preview.currentEol
+                          ? `${formatWriteEol(preview.currentEol)} → ${formatWriteEol(preview.eol)}`
+                          : formatWriteEol(preview.eol)}
+                      </span>
+                    </div>
+                    {preview.kind === 'overwrite' && (
+                      <>
+                        <div className="write-preview-note">
+                          {t('原文件仅在本机内存中比较，不会发送给模型。')}
+                        </div>
+                        <div className="write-preview-diff mono" data-testid="write-preview-diff">
+                          {preview.lines.map((line, idx) => (
+                            <div
+                              key={idx}
+                              className={`diff-line diff-${line.type}`}
+                              data-line-type={line.type}
+                            >
+                              {line.type === 'gap' ? (
+                                <span className="diff-gap">
+                                  {t('省略 {count} 行未变更内容', { count: line.skipped ?? 0 })}
+                                </span>
+                              ) : (
+                                <>
+                                  <span className="diff-marker">
+                                    {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+                                  </span>
+                                  <span className="diff-num">{line.oldLine ?? ''}</span>
+                                  <span className="diff-num">{line.newLine ?? ''}</span>
+                                  <span className="diff-text">{line.text}</span>
+                                </>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                    {preview.kind !== 'overwrite' && preview.proposedText !== undefined && (
+                      <div className="write-preview-proposed" data-testid="write-preview-proposed">
+                        <div className="write-preview-sub">{t('拟写内容')}</div>
+                        <pre className="mono">{preview.proposedText}</pre>
+                      </div>
+                    )}
+                    {preview.kind === 'blocked' && (
+                      <div className="write-preview-blocked" data-testid="write-preview-blocked">
+                        <span>{blockedWriteReasonText(preview.blockedReason)}</span>
+                        {onOpenSftpPath && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            data-testid="write-preview-manual"
+                            onClick={() => onOpenSftpPath(req.sessionId, preview.path)}
+                          >
+                            {t('在 SFTP 中手动处理')}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="agent-approval-reason">{t(req.reason)}</div>
                 <div className="agent-approval-actions">
                   <button
                     type="button"
                     className="btn-ghost btn-xs"
+                    data-testid="approval-reject"
                     onClick={() => void resolveApproval('rejected')}
                   >
                     {t('拒绝')}
@@ -2223,7 +2360,8 @@ export function AgentPanel({
                   <button
                     type="button"
                     className="btn-danger btn-xs"
-                    disabled={Boolean(req.sensitive) && !sensitiveConfirm}
+                    data-testid="approval-approve"
+                    disabled={(Boolean(req.sensitive) && !sensitiveConfirm) || previewBlocked}
                     onClick={() => void resolveApproval('approved')}
                   >
                     {t('允许执行')}

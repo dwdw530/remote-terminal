@@ -159,6 +159,18 @@ export class PortForwardManager extends EventEmitter {
     if (off) off.call(this.pool, 'state', this.handlePoolState)
   }
 
+  /** Number of running/starting port-forward rules, optionally limited to some sessions. */
+  activeCount(sessionIds?: readonly string[]): number {
+    let count = 0
+    for (const runtime of this.runtimes.values()) {
+      const status = runtime.state.status
+      if (status !== 'active' && status !== 'starting') continue
+      if (sessionIds && !sessionIds.includes(runtime.state.sessionId)) continue
+      count += 1
+    }
+    return count
+  }
+
   list(sessionId?: string): PortForwardListResult {
     const rules = listPortForwards(sessionId, this.db)
     const states = rules.map((rule) => {
