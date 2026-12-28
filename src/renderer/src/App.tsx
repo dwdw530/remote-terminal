@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   AppSettings,
   AppearanceStateSnapshot,
@@ -50,6 +50,22 @@ import {
   type PanelSideContext,
   type PanelWidthPrefs
 } from './workspace/panelWidths'
+import {
+  SFTP_HEIGHT_DEFAULT,
+  nextSftpHeightForKey,
+  readSftpHeight,
+  resolveSftpDrawerHeight,
+  sftpDrawerLimits,
+  writeSftpHeight,
+  type SftpLayoutInput
+} from './workspace/sftpHeight'
+import {
+  clearWorkspace,
+  hasWorkspaceSnapshot,
+  readWorkspaceSnapshot,
+  restoreWorkspace,
+  writeWorkspace
+} from './workspace/workspaceRestore'
 import { TerminalPane } from './components/TerminalPane'
 import { SplitLayoutView } from './components/SplitLayoutView'
 import { SessionModal } from './components/SessionModal'
@@ -87,6 +103,104 @@ function formatUpdateBytes(bytes: number): string {
   return `${value >= 100 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`
 }
 
+const HOME_SHORTCUTS: ReadonlyArray<{ keys: string; label: string }> = [
+  { keys: 'Ctrl+Shift+D', label: '左右分屏' },
+  { keys: 'Ctrl+Shift+E', label: '上下分屏' },
+  { keys: 'Ctrl+Shift+F', label: '终端搜索' },
+  { keys: 'Ctrl+Shift+A', label: 'AI 诊断' },
+  { keys: 'Ctrl+Shift+C / V', label: '复制与粘贴' },
+  { keys: 'Ctrl+Tab', label: '切换标签' },
+  { keys: 'Ctrl+Shift+W', label: '关闭当前窗格' }
+]
+
+function HomeSessionIcon({ type }: { type: SessionType }): React.JSX.Element {
+  return (
+    <span className={`quick-item-icon is-${type}`} aria-hidden="true">
+      {type === 'rdp' ? (
+        <svg viewBox="0 0 48 48" focusable="false">
+          <rect x="9" y="10" width="30" height="21" rx="3" />
+          <path d="M24 31v7M16 38h16" />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 48 48" focusable="false">
+          <rect x="10" y="12" width="28" height="24" rx="4" />
+          <path d="M16 20l4 4-4 4m8 0h7" />
+        </svg>
+      )}
+    </span>
+  )
+}
+
+interface HomeSessionCardProps {
+  session: SessionRecord
+  metaLabel?: string
+  metaValue?: string
+  metaMono?: boolean
+  isSingle: boolean
+  isTotalSingle: boolean
+  onOpen: (session: SessionRecord) => void
+}
+
+function HomeSessionCard({
+  session,
+  metaLabel,
+  metaValue,
+  metaMono,
+  isSingle,
+  isTotalSingle,
+  onOpen
+}: HomeSessionCardProps): React.JSX.Element {
+  const secondary = metaLabel && metaValue ? { label: metaLabel, value: metaValue } : null
+  const classes = [
+    'quick-item',
+    session.color ? `color-${session.color}` : '',
+    isSingle ? 'is-single' : '',
+    isTotalSingle ? 'is-total-single' : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+  return (
+    <button
+      type="button"
+      className={classes}
+      onClick={() => onOpen(session)}
+      title={session.name}
+    >
+      <HomeSessionIcon type={session.type} />
+      <span className="quick-item-main">
+        <span className="quick-item-head">
+          <strong className="quick-item-name" title={session.name}>
+            {session.name}
+          </strong>
+          <span className={`proto-pill proto-${session.type}`}>
+            {session.type.toUpperCase()}
+          </span>
+        </span>
+        <span className="quick-item-address mono">
+          {session.type === 'ssh' ? `${session.username || '-'}@` : ''}
+          {session.host}:{session.port}
+        </span>
+      </span>
+      {secondary && (
+        <span className="quick-item-meta">
+          <span className="quick-item-meta-label">{secondary.label}</span>
+          <span
+            className={`quick-item-meta-value${metaMono ? ' mono' : ''}`}
+            title={secondary.value}
+          >
+            {secondary.value}
+          </span>
+        </span>
+      )}
+      <span className="quick-item-arrow" aria-hidden="true">
+        <svg viewBox="0 0 12 14" focusable="false">
+          <path d="M2 1l7 6-7 6" />
+        </svg>
+      </span>
+    </button>
+  )
+}
+
 export default function App(): React.JSX.Element {
   useLanguage()
   const [sessions, setSessions] = useState<SessionRecord[]>([])
@@ -108,9 +222,12 @@ export default function App(): React.JSX.Element {
     terminalLogDir: '',
     terminalLogStripAnsi: true,
     aiSaveHistory: true,
+    restoreWorkspace: false,
     mcpEnabled: false,
     mcpPort: 18450
   })
+  const [sessionsReady, setSessionsReady] = useState(false)
+  const [settingsReady, setSettingsReady] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<'general' | 'appearance' | 'mcp'>('general')
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
@@ -151,6 +268,16 @@ export default function App(): React.JSX.Element {
   const panelPrefsRef = useRef(panelPrefs)
   panelPrefsRef.current = panelPrefs
   const [panelViewportWidth, setPanelViewportWidth] = useState(() => window.innerWidth)
+  const [sftpPref, setSftpPref] = useState<number>(() => readSftpHeight())
+  const sftpPrefRef = useRef(sftpPref)
+  sftpPrefRef.current = sftpPref
+  const [sftpDragPreview, setSftpDragPreview] = useState<number | null>(null)
+  const sftpPersistTimer = useRef<number | null>(null)
+  const workspaceColRef = useRef<HTMLDivElement | null>(null)
+  const [sftpLayout, setSftpLayout] = useState<SftpLayoutInput>({
+    columnHeight: 0,
+    otherHeight: 0
+  })
   const [panelDisplayed, setPanelDisplayed] = useState<PanelWidthPrefs>(() =>
     resolvePanelWidths({
       viewportWidth: window.innerWidth,
@@ -186,7 +313,18 @@ export default function App(): React.JSX.Element {
   const [activeTabId, setActiveTabId] = useState<string | null>(null)
   const [panes, setPanes] = useState<Record<string, PaneMeta>>({})
   const [paneSnapshots, setPaneSnapshots] = useState<Record<string, PaneSnapshot>>({})
+  const [pendingConnectPaneIds, setPendingConnectPaneIds] = useState<Record<string, true>>({})
   const [searchOpenPaneId, setSearchOpenPaneId] = useState<string | null>(null)
+  const restoredRef = useRef(false)
+  const workspaceReadyRef = useRef(false)
+  const workspacePersistTimer = useRef<number | null>(null)
+  const workspaceRef = useRef<{ tabs: WorkspaceTab[]; activeTabId: string | null; panes: Record<string, PaneMeta> }>({
+    tabs: [],
+    activeTabId: null,
+    panes: {}
+  })
+  const restoreEnabledRef = useRef(false)
+  restoreEnabledRef.current = settings.restoreWorkspace
 
   const noticeTimerRef = useRef<number | null>(null)
   const syncControlRef = useRef<HTMLDivElement | null>(null)
@@ -209,8 +347,12 @@ export default function App(): React.JSX.Element {
     const seq = ++sessionLoadSeqRef.current
     const res = await window.remoteApi.session.list()
     if (seq !== sessionLoadSeqRef.current) return
-    if (res.ok) setSessions(res.data)
-    else showNotice(res.error, 'error')
+    if (res.ok) {
+      setSessions(res.data)
+      setSessionsReady(true)
+    } else {
+      showNotice(res.error, 'error')
+    }
   }, [showNotice])
 
   const refreshGroups = useCallback(async () => {
@@ -247,6 +389,7 @@ export default function App(): React.JSX.Element {
       if (!res.ok) return
       setSettings(res.data)
       setLanguage(res.data.language)
+      setSettingsReady(true)
     })
     const applySnapshot = (snapshot: AppearanceStateSnapshot): void => {
       if (!acceptAppearanceSnapshot(snapshot)) return
@@ -347,6 +490,159 @@ export default function App(): React.JSX.Element {
     terminalRegistry.applySnapshot(appearance)
   }, [appearance])
 
+  // Restore the saved SSH workspace exactly once, after both the settings and
+  // the session list have loaded successfully. Restored panes stay pending and
+  // never create terminals or SSH connections until the user clicks connect.
+  useEffect(() => {
+    if (restoredRef.current || !sessionsReady || !settingsReady) return
+    restoredRef.current = true
+    workspaceReadyRef.current = true
+    if (!settings.restoreWorkspace) {
+      clearWorkspace()
+      return
+    }
+    const snapshot = readWorkspaceSnapshot()
+    if (!snapshot) {
+      if (hasWorkspaceSnapshot()) clearWorkspace()
+      return
+    }
+    const restored = restoreWorkspace(snapshot, sessions)
+    if (restored.tabs.length === 0) {
+      // Keep the snapshot: an empty or temporarily unavailable session list
+      // must not erase a valid saved layout. Only explicit close clears it.
+      if (restored.skippedPanes > 0) {
+        showNotice(
+          t('已返回会话工作台，已跳过 {count} 个失效窗格。', { count: restored.skippedPanes }),
+          'info'
+        )
+      }
+      return
+    }
+    setPanes(restored.panes)
+    setTabs(restored.tabs)
+    setActiveTabId(restored.activeTabId)
+    const pendingIds: Record<string, true> = {}
+    for (const paneId of Object.keys(restored.panes)) pendingIds[paneId] = true
+    setPendingConnectPaneIds(pendingIds)
+    const paneCount = Object.keys(restored.panes).length
+    const skippedText =
+      restored.skippedPanes > 0
+        ? t('，已跳过 {count} 个失效窗格', { count: restored.skippedPanes })
+        : ''
+    showNotice(
+      t('已恢复 {tabs} 个标签、{panes} 个窗格{skipped}。请选择要连接的窗格。', {
+        tabs: restored.tabs.length,
+        panes: paneCount,
+        skipped: skippedText
+      }),
+      'info'
+    )
+    // Keep the session/pane refs immediately consistent for unload-time writes.
+    workspaceRef.current = {
+      tabs: restored.tabs,
+      activeTabId: restored.activeTabId,
+      panes: restored.panes
+    }
+  }, [sessionsReady, settingsReady, settings.restoreWorkspace, sessions, showNotice])
+
+  // Keep the latest workspace in a ref so debounced and unload-time writes see it.
+  useEffect(() => {
+    workspaceRef.current = { tabs, activeTabId, panes }
+  }, [tabs, activeTabId, panes])
+
+  // Persist workspace layout changes (debounced) once restore has finished and
+  // the user enabled the option. Closing the last tab removes the snapshot.
+  useEffect(() => {
+    if (!workspaceReadyRef.current) return
+    if (!restoredRef.current) return
+    if (!settings.restoreWorkspace) return
+    if (workspacePersistTimer.current !== null) {
+      window.clearTimeout(workspacePersistTimer.current)
+      workspacePersistTimer.current = null
+    }
+    workspacePersistTimer.current = window.setTimeout(() => {
+      workspacePersistTimer.current = null
+      if (!restoreEnabledRef.current) return
+      const current = workspaceRef.current
+      if (current.tabs.length === 0) return
+      writeWorkspace(current.tabs, current.activeTabId, current.panes)
+    }, 120)
+  }, [tabs, activeTabId, panes, settings.restoreWorkspace])
+
+  // Flush the final valid layout on reload/exit without treating app teardown as a user close.
+  useEffect(() => {
+    const flush = (): void => {
+      if (!restoreEnabledRef.current || !restoredRef.current) return
+      if (workspacePersistTimer.current !== null) {
+        window.clearTimeout(workspacePersistTimer.current)
+        workspacePersistTimer.current = null
+      }
+      const current = workspaceRef.current
+      if (current.tabs.length === 0) return
+      writeWorkspace(current.tabs, current.activeTabId, current.panes)
+    }
+    const onPageHide = (): void => flush()
+    const onBeforeUnload = (): void => flush()
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => {
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('beforeunload', onBeforeUnload)
+    }
+  }, [])
+
+  // Turning the option off clears the saved snapshot while keeping live tabs and connections.
+  const previousRestoreEnabledRef = useRef(settings.restoreWorkspace)
+  useEffect(() => {
+    const prev = previousRestoreEnabledRef.current
+    previousRestoreEnabledRef.current = settings.restoreWorkspace
+    if (prev && !settings.restoreWorkspace) {
+      if (workspacePersistTimer.current !== null) {
+        window.clearTimeout(workspacePersistTimer.current)
+        workspacePersistTimer.current = null
+      }
+      clearWorkspace()
+    } else if (!prev && settings.restoreWorkspace && restoredRef.current) {
+      // Re-enabled at runtime (or initial load): save the current layout only
+      // when there are live tabs. An empty workspace must not erase a snapshot
+      // that was just skipped because all sessions were temporarily invalid.
+      const current = workspaceRef.current
+      if (current.tabs.length > 0) {
+        writeWorkspace(current.tabs, current.activeTabId, current.panes)
+      }
+    }
+  }, [settings.restoreWorkspace])
+
+  // Clear pending state when a restored pane actually starts connecting or is closed.
+  useEffect(() => {
+    setPendingConnectPaneIds((prev) => {
+      let changed = false
+      const next: Record<string, true> = {}
+      for (const paneId of Object.keys(prev)) {
+        if (!(paneId in panes)) {
+          changed = true
+          continue
+        }
+        const snap = paneSnapshots[paneId]
+        if (snap && snap.status !== 'idle') {
+          changed = true
+          continue
+        }
+        next[paneId] = true
+      }
+      return changed ? next : prev
+    })
+  }, [panes, paneSnapshots])
+
+  const markPaneConnecting = useCallback((paneId: string) => {
+    setPendingConnectPaneIds((prev) => {
+      if (!(paneId in prev)) return prev
+      const next = { ...prev }
+      delete next[paneId]
+      return next
+    })
+  }, [])
+
   const sessionMap = useMemo(() => {
     const map = new Map<string, SessionRecord>()
     for (const s of sessions) map.set(s.id, s)
@@ -366,10 +662,45 @@ export default function App(): React.JSX.Element {
 
   const activePaneMeta = activeTab ? panes[activeTab.activePaneId] ?? null : null
   const activePaneSnap = activeTab ? paneSnapshots[activeTab.activePaneId] ?? null : null
+  // A restored pane that is still pending must not be treated as a live connection.
+  const pendingConnectSessionIds = useMemo(() => {
+    const pending = new Set<string>()
+    const connected = new Set<string>()
+    for (const paneId of Object.keys(pendingConnectPaneIds)) {
+      const meta = panes[paneId]
+      if (meta) pending.add(meta.sessionId)
+    }
+    for (const [paneId, snap] of Object.entries(paneSnapshots)) {
+      const meta = panes[paneId]
+      if (meta && snap.status === 'connected') connected.add(meta.sessionId)
+    }
+    for (const sid of Object.keys(states)) {
+      if (states[sid] === 'connected' || states[sid] === 'connecting') connected.add(sid)
+    }
+    const onlyPending: string[] = []
+    for (const sid of pending) {
+      if (!connected.has(sid)) onlyPending.push(sid)
+    }
+    return onlyPending
+  }, [pendingConnectPaneIds, paneSnapshots, panes, states])
+  const connectedSessionIds = useMemo(() => {
+    const connected = new Set<string>()
+    for (const [paneId, snap] of Object.entries(paneSnapshots)) {
+      const meta = panes[paneId]
+      if (meta && snap.status === 'connected') connected.add(meta.sessionId)
+    }
+    return connected
+  }, [paneSnapshots, panes])
   // An already open drawer must not follow a failed pane and start a second connection.
-  const panelSessionId = !pendingAction && activePaneSnap?.status === 'connected'
-    ? activePaneMeta?.sessionId ?? null
-    : null
+  // A restored pending pane targets its own host so SFTP/monitor can show the
+  // explicit "connect this pane" prompt instead of silently picking another host.
+  const activePaneIsPending = activePaneMeta ? activePaneMeta.paneId in pendingConnectPaneIds : false
+  const panelSessionId =
+    !pendingAction &&
+    activePaneMeta &&
+    (connectedSessionIds.has(activePaneMeta.sessionId) || activePaneIsPending)
+      ? activePaneMeta.sessionId
+      : null
   const activeNegotiated =
     activePaneSnap?.negotiated ??
     (activePaneMeta ? negotiatedBySession[activePaneMeta.sessionId] : undefined)
@@ -598,6 +929,12 @@ export default function App(): React.JSX.Element {
   const handleClosePane = useCallback((tabId: string, paneId: string) => {
     terminalRegistry.destroy(paneId)
     setSearchOpenPaneId((cur) => (cur === paneId ? null : cur))
+    setPendingConnectPaneIds((prev) => {
+      if (!(paneId in prev)) return prev
+      const next = { ...prev }
+      delete next[paneId]
+      return next
+    })
     setPanes((prev) => {
       if (!(paneId in prev)) return prev
       const next = { ...prev }
@@ -623,6 +960,13 @@ export default function App(): React.JSX.Element {
           const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)]
           return fallback ? fallback.tabId : null
         })
+        if (nextTabs.length === 0) {
+          if (workspacePersistTimer.current !== null) {
+            window.clearTimeout(workspacePersistTimer.current)
+            workspacePersistTimer.current = null
+          }
+          clearWorkspace()
+        }
         return nextTabs
       }
       const remaining = collectPaneIds(updatedRoot)
@@ -644,6 +988,17 @@ export default function App(): React.JSX.Element {
         terminalRegistry.destroy(id)
       }
       setSearchOpenPaneId((cur) => (cur && ids.includes(cur) ? null : cur))
+      setPendingConnectPaneIds((prevPending) => {
+        let changed = false
+        const next = { ...prevPending }
+        for (const id of ids) {
+          if (id in next) {
+            delete next[id]
+            changed = true
+          }
+        }
+        return changed ? next : prevPending
+      })
       setPanes((pPrev) => {
         const next = { ...pPrev }
         for (const id of ids) delete next[id]
@@ -660,6 +1015,13 @@ export default function App(): React.JSX.Element {
         const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)]
         return fallback ? fallback.tabId : null
       })
+      if (nextTabs.length === 0) {
+        if (workspacePersistTimer.current !== null) {
+          window.clearTimeout(workspacePersistTimer.current)
+          workspacePersistTimer.current = null
+        }
+        clearWorkspace()
+      }
       return nextTabs
     })
   }, [])
@@ -671,6 +1033,18 @@ export default function App(): React.JSX.Element {
       )
     )
   }, [])
+
+  const flushWorkspaceNow = useCallback((): void => {
+    if (!restoreEnabledRef.current || !restoredRef.current) return
+    if (workspacePersistTimer.current !== null) {
+      window.clearTimeout(workspacePersistTimer.current)
+      workspacePersistTimer.current = null
+    }
+    const current = workspaceRef.current
+    if (current.tabs.length === 0) return
+    writeWorkspace(current.tabs, current.activeTabId, current.panes)
+  }, [])
+
 
   const handlePaneFocus = useCallback((tabId: string, paneId: string) => {
     setTabs((prev) =>
@@ -763,6 +1137,15 @@ export default function App(): React.JSX.Element {
           openPanelFor(session.id, action)
           return
         }
+        if (existing.paneId in pendingConnectPaneIds) {
+          showNotice(
+            t('该窗格待连接，请先点击“连接此窗格”后再打开{feature}', {
+              feature: action === 'sftp' ? 'SFTP' : t('监控')
+            }),
+            'error'
+          )
+          return
+        }
         if (!snap || snap.status === 'idle' || snap.status === 'connecting') {
           setPendingAction({
             sessionId: session.id,
@@ -804,6 +1187,7 @@ export default function App(): React.JSX.Element {
       openPanelFor,
       paneSnapshots,
       panes,
+      pendingConnectPaneIds,
       sessions,
       showNotice,
       tabs
@@ -981,6 +1365,131 @@ export default function App(): React.JSX.Element {
     },
     []
   )
+
+  const queueSftpPref = useCallback((height: number, immediate: boolean): void => {
+    const next = Math.max(0, Math.round(height))
+    sftpPrefRef.current = next
+    setSftpPref(next)
+    if (sftpPersistTimer.current !== null) {
+      window.clearTimeout(sftpPersistTimer.current)
+      sftpPersistTimer.current = null
+    }
+    if (immediate) {
+      writeSftpHeight(next)
+    } else {
+      // Keyboard nudges arrive rapidly; coalesce their writes.
+      sftpPersistTimer.current = window.setTimeout(() => {
+        sftpPersistTimer.current = null
+        writeSftpHeight(sftpPrefRef.current)
+      }, 250)
+    }
+  }, [])
+
+  // Measure the central column so the SFTP drawer height respects the header,
+  // status bar, divider and any other open drawers.
+  useLayoutEffect(() => {
+    const column = workspaceColRef.current
+    if (!column) return
+    const measure = (): void => {
+      const columnHeight = column.clientHeight
+      let otherHeight = 0
+      for (const child of Array.from(column.children)) {
+        if (child.classList.contains('stage')) continue
+        if (child.classList.contains('sftp-drawer')) continue
+        if (child.classList.contains('panel-resizer-sftp')) continue
+        otherHeight += child.getBoundingClientRect().height
+      }
+      setSftpLayout((prev) =>
+        Math.abs(prev.columnHeight - columnHeight) < 0.5 &&
+        Math.abs(prev.otherHeight - otherHeight) < 0.5
+          ? prev
+          : { columnHeight, otherHeight }
+      )
+    }
+    measure()
+    const resizeObserver = new ResizeObserver(measure)
+    const observed = new Set<Element>()
+    const syncObserved = (): void => {
+      for (const child of Array.from(column.children)) {
+        if (child.classList.contains('stage') || child.classList.contains('sftp-drawer')) continue
+        if (!observed.has(child)) {
+          observed.add(child)
+          resizeObserver.observe(child)
+        }
+      }
+      for (const child of Array.from(observed)) {
+        if (!column.contains(child)) {
+          resizeObserver.unobserve(child)
+          observed.delete(child)
+        }
+      }
+    }
+    syncObserved()
+    resizeObserver.observe(column)
+    const mutationObserver = new MutationObserver(() => {
+      syncObserved()
+      measure()
+    })
+    mutationObserver.observe(column, { childList: true })
+    return () => {
+      resizeObserver.disconnect()
+      mutationObserver.disconnect()
+    }
+  }, [sftpOpen, monitorOpen, execDrawerOpen, efficiencyOpen, portForwardOpen, panelViewportWidth])
+
+  useEffect(
+    () => () => {
+      if (sftpPersistTimer.current !== null) {
+        window.clearTimeout(sftpPersistTimer.current)
+        sftpPersistTimer.current = null
+        writeSftpHeight(sftpPrefRef.current)
+      }
+    },
+    []
+  )
+
+  const sftpHeight = resolveSftpDrawerHeight({
+    ...sftpLayout,
+    preferred: sftpDragPreview ?? sftpPref
+  })
+  const sftpHeightRef = useRef(sftpHeight)
+  sftpHeightRef.current = sftpHeight
+  const sftpResizeLimits = sftpDrawerLimits(sftpLayout)
+  // No handle when other drawers leave no room to resize into.
+  const sftpResizable = sftpResizeLimits.max > sftpResizeLimits.min
+
+  const previewSftpHeight = useCallback((height: number): void => {
+    setSftpDragPreview(height)
+  }, [])
+
+  const commitSftpHeight = useCallback(
+    (height: number): void => {
+      setSftpDragPreview(null)
+      queueSftpPref(height, true)
+    },
+    [queueSftpPref]
+  )
+
+  const cancelSftpHeight = useCallback((): void => {
+    setSftpDragPreview(null)
+  }, [])
+
+  const stepSftpHeight = useCallback(
+    (key: 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown'): void => {
+      if (key !== 'ArrowUp' && key !== 'ArrowDown') return
+      const current = sftpHeightRef.current
+      const next = nextSftpHeightForKey(current, key, sftpLayout)
+      if (next === null || next === current) return
+      queueSftpPref(next, false)
+    },
+    [queueSftpPref, sftpLayout]
+  )
+
+  const resetSftpHeight = useCallback((): void => {
+    setSftpDragPreview(null)
+    // Persist the default preference so wider windows restore the default too.
+    queueSftpPref(SFTP_HEIGHT_DEFAULT, true)
+  }, [queueSftpPref])
 
   const handleAiDiagnose = useCallback(
     (sessionId: string, selectedText: string | null) => {
@@ -1307,19 +1816,21 @@ export default function App(): React.JSX.Element {
           />
           <PanelResizer
             side="sidebar"
-            width={panelDisplayed.sidebar}
+            value={panelDisplayed.sidebar}
             min={sidebarResizeLimits.min}
             max={sidebarResizeLimits.max}
             onPreview={(width) => previewPanelWidth('sidebar', width)}
             onCommit={(width) => commitPanelWidth('sidebar', width)}
             onCancel={(width) => cancelPanelWidth('sidebar', width)}
-            onStep={(key) => stepPanelWidth('sidebar', key)}
+            onStep={(key) => {
+              if (key === 'ArrowLeft' || key === 'ArrowRight') stepPanelWidth('sidebar', key)
+            }}
             onReset={() => resetPanelWidth('sidebar')}
           />
         </>
       )}
 
-      <div className="workspace-col">
+      <div className="workspace-col" ref={workspaceColRef}>
         <header className="tab-bar">
           <button
             type="button"
@@ -1650,171 +2161,156 @@ export default function App(): React.JSX.Element {
           {tabs.length === 0 ? (
             <div className="welcome-stage">
               <div className="welcome-card">
-                <h1>{t('会话工作台')}</h1>
-                <p>
+                <h1 className="home-title">{t('会话工作台')}</h1>
+                <p className="home-desc">
                   {t(
-                    '从收藏、最近使用或左侧分组树选择主机；SSH 使用内嵌终端，RDP 通过系统远程桌面客户端打开。'
+                    '从收藏、最近使用或左侧分组树选择主机。SSH 在内嵌终端打开，RDP 使用系统远程桌面。'
                   )}
                 </p>
 
-                {sessions.length === 0 ? (
-                  <div className="welcome-empty">
-                    <div className="welcome-cta">
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => openNewSession(null, 'ssh')}
-                      >
-                        {t('+ 新建 SSH 会话')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        onClick={() => openNewSession(null, 'rdp')}
-                      >
-                        {t('+ 新建 RDP 会话')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        onClick={() => setTransferOpen(true)}
-                      >
-                        {t('导入会话')}
-                      </button>
-                    </div>
-                    <p className="welcome-empty-hint">
-                      {t('还没有会话。新建一个主机，或从 JSON / ~/.ssh/config 导入。')}
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    {favoriteHome.length > 0 && (
-                      <section className="home-section">
-                        <div className="home-section-head">
-                          <span>{t('我的收藏')}</span>
-                          <span className="mono">{favoriteHome.length}</span>
-                        </div>
-                        <div className="quick-grid">
-                          {favoriteHome.map((s) => (
-                            <button
-                              key={s.id}
-                              type="button"
-                              className={`quick-item ${s.color ? `color-${s.color}` : ''}`}
-                              onClick={() => void openSession(s)}
-                            >
-                              <div className="quick-item-top">
-                                <strong>{s.name}</strong>
-                                <span className={`proto-pill proto-${s.type}`}>
-                                  {s.type.toUpperCase()}
-                                </span>
-                              </div>
-                              <span className="mono quick-item-sub">
-                                {s.type === 'ssh' ? `${s.username || '-'}@` : ''}
-                                {s.host}:{s.port}
-                              </span>
-                              {s.groupId && (
-                                <span className="quick-item-group">
-                                  {groupPathNames(groups, s.groupId).join(' / ')}
-                                </span>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
-
-                    {recentHome.length > 0 && (
-                      <section className="home-section">
-                        <div className="home-section-head">
-                          <span>{t('最近使用')}</span>
-                          <span className="mono">{recentHome.length}</span>
-                        </div>
-                        <div className="quick-grid">
-                          {recentHome.map((s) => (
-                            <button
-                              key={s.id}
-                              type="button"
-                              className={`quick-item ${s.color ? `color-${s.color}` : ''}`}
-                              onClick={() => void openSession(s)}
-                            >
-                              <div className="quick-item-top">
-                                <strong>{s.name}</strong>
-                                <span className={`proto-pill proto-${s.type}`}>
-                                  {s.type.toUpperCase()}
-                                </span>
-                              </div>
-                              <span className="mono quick-item-sub">
-                                {s.type === 'ssh' ? `${s.username || '-'}@` : ''}
-                                {s.host}:{s.port}
-                              </span>
-                              {s.lastUsedAt && (
-                                <span className="quick-item-group">
-                                  {new Date(s.lastUsedAt).toLocaleString()}
-                                </span>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
-
-                    {favoriteHome.length === 0 && recentHome.length === 0 && (
-                      <div className="welcome-guide">
-                        {t(
-                          '已有会话但暂无收藏或使用记录。请在左侧会话栏选择分组或主机，右键可收藏与整理。'
-                        )}
+                <div className="home-sessions">
+                  {sessions.length === 0 ? (
+                    <div className="welcome-empty">
+                      <div className="welcome-cta">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() => openNewSession(null, 'ssh')}
+                        >
+                          {t('+ 新建 SSH 会话')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          onClick={() => openNewSession(null, 'rdp')}
+                        >
+                          {t('+ 新建 RDP 会话')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          onClick={() => setTransferOpen(true)}
+                        >
+                          {t('导入会话')}
+                        </button>
                       </div>
-                    )}
-
-                    <div className="home-quick-actions">
-                      <button
-                        type="button"
-                        className="btn-primary btn-xs"
-                        onClick={() => openNewSession(null, 'ssh')}
-                      >
-                        {t('+ 新建 SSH')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        onClick={() => openNewSession(null, 'rdp')}
-                      >
-                        {t('+ 新建 RDP')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        onClick={() => setTransferOpen(true)}
-                      >
-                        {t('导入 / 导出')}
-                      </button>
+                      <p className="welcome-empty-hint">
+                        {t('还没有会话。新建一个主机，或从 JSON / ~/.ssh/config 导入。')}
+                      </p>
                     </div>
-                  </>
+                  ) : (
+                    <>
+                      {favoriteHome.length > 0 && (
+                        <section
+                          className={`home-section${favoriteHome.length === 1 ? ' is-single' : ''}`}
+                        >
+                          <div className="home-section-head">
+                            <span className="home-section-title">{t('我的收藏')}</span>
+                            <span className="home-section-count">({favoriteHome.length})</span>
+                          </div>
+                          <div className="home-section-grid">
+                            {favoriteHome.map((s) => (
+                              <HomeSessionCard
+                                key={s.id}
+                                session={s}
+                                metaLabel={s.groupId ? t('分组') : undefined}
+                                metaValue={
+                                  s.groupId
+                                    ? groupPathNames(groups, s.groupId).join(' / ')
+                                    : undefined
+                                }
+                                isSingle={favoriteHome.length === 1}
+                                isTotalSingle={
+                                  favoriteHome.length + recentHome.length === 1
+                                }
+                                onOpen={(session) => void openSession(session)}
+                              />
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      {recentHome.length > 0 && (
+                        <section
+                          className={`home-section${recentHome.length === 1 ? ' is-single' : ''}`}
+                        >
+                          <div className="home-section-head">
+                            <span className="home-section-title">{t('最近使用')}</span>
+                            <span className="home-section-count">({recentHome.length})</span>
+                          </div>
+                          <div className="home-section-grid">
+                            {recentHome.map((s) => (
+                              <HomeSessionCard
+                                key={s.id}
+                                session={s}
+                                metaLabel={s.lastUsedAt ? t('上次使用') : undefined}
+                                metaValue={
+                                  s.lastUsedAt
+                                    ? new Date(s.lastUsedAt).toLocaleString()
+                                    : undefined
+                                }
+                                metaMono
+                                isSingle={recentHome.length === 1}
+                                isTotalSingle={
+                                  favoriteHome.length + recentHome.length === 1
+                                }
+                                onOpen={(session) => void openSession(session)}
+                              />
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      {favoriteHome.length === 0 && recentHome.length === 0 && (
+                        <div className="welcome-guide">
+                          {t(
+                            '已有会话但暂无收藏或使用记录。请在左侧会话栏选择分组或主机，右键可收藏与整理。'
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {sessions.length > 0 && (
+                  <div className="home-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => openNewSession(null, 'ssh')}
+                    >
+                      {t('+ 新建 SSH')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => openNewSession(null, 'rdp')}
+                    >
+                      {t('+ 新建 RDP')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setTransferOpen(true)}
+                    >
+                      {t('导入 / 导出')}
+                    </button>
+                  </div>
                 )}
 
-                <div className="shortcut-grid mono">
-                  <div>
-                    <kbd>Ctrl+Shift+D</kbd> {t('左右分屏')}
+                <div className="home-divider" aria-hidden="true" />
+
+                <section className="home-shortcuts" aria-label={t('常用快捷键')}>
+                  <h2 className="home-shortcuts-title">{t('常用快捷键')}</h2>
+                  <div className="shortcut-grid mono">
+                    {HOME_SHORTCUTS.map((item) => (
+                      <div className="shortcut-item" key={item.keys}>
+                        <kbd>{item.keys}</kbd>
+                        <span className="shortcut-label">{t(item.label)}</span>
+                      </div>
+                    ))}
                   </div>
-                  <div>
-                    <kbd>Ctrl+Shift+E</kbd> {t('上下分屏')}
-                  </div>
-                  <div>
-                    <kbd>Ctrl+Shift+F</kbd> {t('终端搜索')}
-                  </div>
-                  <div>
-                    <kbd>Ctrl+Shift+A</kbd> {t('AI 诊断')}
-                  </div>
-                  <div>
-                    <kbd>Ctrl+Shift+C / V</kbd> {t('复制与粘贴')}
-                  </div>
-                  <div>
-                    <kbd>Ctrl+Tab</kbd> {t('切换标签')}
-                  </div>
-                  <div>
-                    <kbd>Ctrl+Shift+W</kbd> {t('关闭当前窗格')}
-                  </div>
-                </div>
+                </section>
               </div>
             </div>
           ) : (
@@ -1828,6 +2324,9 @@ export default function App(): React.JSX.Element {
                   <SplitLayoutView
                     node={tab.root}
                     onResizeSplit={(splitId, ratio) => handleResizeSplit(tab.tabId, splitId, ratio)}
+                    onResizeSplitEnd={() => {
+                      window.setTimeout(() => flushWorkspaceNow(), 0)
+                    }}
                     renderLeaf={(paneId) => {
                       const meta = panes[paneId]
                       if (!meta) return null
@@ -1842,6 +2341,8 @@ export default function App(): React.JSX.Element {
                           isActive={isTabVisible && tab.activePaneId === paneId}
                           isTabVisible={isTabVisible}
                           searchOpen={searchOpenPaneId === paneId}
+                          pendingConnect={paneId in pendingConnectPaneIds}
+                          onConnectPending={() => markPaneConnecting(paneId)}
                           onFocus={() => handlePaneFocus(tab.tabId, paneId)}
                           onToggleSearch={(open) => {
                             setSearchOpenPaneId((cur) => {
@@ -1866,27 +2367,45 @@ export default function App(): React.JSX.Element {
         </main>
 
         {sftpOpen && (
-          <SftpPanel
-            sessions={sessions}
-            states={states}
-            preferredSessionId={panelSessionId}
-            menuTarget={panelTarget.sftp}
-            remoteCwdBySession={remoteCwdBySession}
-            onClose={() => {
-              setSftpOpen(false)
-              setPanelTarget((prev) => ({ ...prev, sftp: null }))
-            }}
-            onNotice={showNotice}
-            onEditorDirtyChange={setDirtyRemoteEditor}
-          />
+          <>
+            {sftpResizable && (
+              <PanelResizer
+                side="sftp"
+                value={sftpHeight}
+                min={sftpResizeLimits.min}
+                max={sftpResizeLimits.max}
+                onPreview={previewSftpHeight}
+                onCommit={commitSftpHeight}
+                onCancel={cancelSftpHeight}
+                onStep={stepSftpHeight}
+                onReset={resetSftpHeight}
+              />
+            )}
+            <SftpPanel
+              sessions={sessions}
+              states={states}
+              preferredSessionId={panelSessionId}
+              pendingOnlySessionIds={pendingConnectSessionIds}
+              menuTarget={panelTarget.sftp}
+              remoteCwdBySession={remoteCwdBySession}
+              onClose={() => {
+                setSftpOpen(false)
+                setPanelTarget((prev) => ({ ...prev, sftp: null }))
+              }}
+              onNotice={showNotice}
+              onEditorDirtyChange={setDirtyRemoteEditor}
+              height={sftpHeight}
+            />
+          </>
         )}
 
         {monitorOpen && (
-          <MonitorPanel
-            sessions={sessions}
-            states={states}
-            preferredSessionId={panelSessionId}
-            menuTarget={panelTarget.monitor}
+            <MonitorPanel
+              sessions={sessions}
+              states={states}
+              preferredSessionId={panelSessionId}
+              pendingOnlySessionIds={pendingConnectSessionIds}
+              menuTarget={panelTarget.monitor}
             onClose={() => {
               setMonitorOpen(false)
               setPanelTarget((prev) => ({ ...prev, monitor: null }))
@@ -1899,7 +2418,9 @@ export default function App(): React.JSX.Element {
           <ExecDrawer
             sessions={sessions}
             states={states}
-            preferredSessionId={activePaneMeta?.sessionId ?? null}
+            preferredSessionId={
+              activePaneSnap?.status === 'connected' ? activePaneMeta?.sessionId ?? null : null
+            }
             onClose={() => setExecDrawerOpen(false)}
           />
         )}
@@ -1975,19 +2496,25 @@ export default function App(): React.JSX.Element {
         <>
           <PanelResizer
             side="agent"
-            width={panelDisplayed.agent}
+            value={panelDisplayed.agent}
             min={agentResizeLimits.min}
             max={agentResizeLimits.max}
             onPreview={(width) => previewPanelWidth('agent', width)}
             onCommit={(width) => commitPanelWidth('agent', width)}
             onCancel={(width) => cancelPanelWidth('agent', width)}
-            onStep={(key) => stepPanelWidth('agent', key)}
+            onStep={(key) => {
+              if (key === 'ArrowLeft' || key === 'ArrowRight') stepPanelWidth('agent', key)
+            }}
             onReset={() => resetPanelWidth('agent')}
           />
           <AgentPanel
             sessions={sessions}
             states={states}
-            preferredSessionId={activePaneMeta?.sessionId ?? null}
+            preferredSessionId={
+              activePaneMeta && !(activePaneMeta.paneId in pendingConnectPaneIds)
+                ? activePaneMeta.sessionId
+                : null
+            }
             activeTerminalId={activePaneSnap?.terminalId ?? null}
             saveHistoryEnabled={settings.aiSaveHistory}
             draftPrompt={draftPrompt}
@@ -2110,6 +2637,24 @@ export default function App(): React.JSX.Element {
                     <option value="exit">{t('退出程序')}</option>
                   </select>
                 </label>
+                </div>
+                <div className="update-section">
+                  <div className="update-section-head">
+                    <span className="update-section-title">{t('工作区')}</span>
+                  </div>
+                  <label className="update-toggle">
+                    <input
+                      type="checkbox"
+                      checked={settings.restoreWorkspace}
+                      onChange={(e) =>
+                        void updateSetting({ restoreWorkspace: e.target.checked })
+                      }
+                    />
+                    <span>{t('启动时恢复上次的 SSH 标签与分屏')}</span>
+                  </label>
+                  <div className="update-hint">
+                    {t('只在本机记住布局。重新打开后，点击各窗格的「连接此窗格」才会连接。')}
+                  </div>
                 </div>
                 <div className="update-section">
                   <div className="update-section-head">

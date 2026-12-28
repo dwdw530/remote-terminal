@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="671" viewBox="0 0 920 671" role="img" aria-labelledby="title desc">
+<title id="title">会话工作台 · 普通窗口设计稿</title>
+<desc id="desc">仅显示中央工作区，使用虚构会话。主机会话占满一行，按钮和快捷键排在下方。</desc>
+<defs><radialGradient id="halo"><stop offset="0" stop-color="#e0edf5"/><stop offset="1" stop-color="#f3f6fa"/></radialGradient></defs>
+<rect x="0" y="0" width="920" height="671" rx="0" fill="#f3f6fa"/>
+<ellipse cx="460" cy="0" rx="440" ry="230" fill="url(#halo)"/>
+<g transform="translate(80 107)" font-family="Microsoft YaHei UI">
+<rect x="0.5" y="0.5" width="759" height="456" rx="12" fill="#ffffff" stroke="#d7e0ea"/>
+<text x="31" y="54" font-size="24" fill="#1b2a3d" font-weight="bold">会话工作台</text>
+<text x="31" y="85" font-size="14" fill="#4b6078">从收藏、最近使用或左侧分组树选择主机。SSH 在内嵌终端打开，RDP 使用系统远程桌面。</text>
+<text x="31" y="129" font-size="15" fill="#1b2a3d" font-weight="bold">最近使用</text>
+<text x="100" y="129" font-size="14" fill="#4b6078">(1)</text>
+<g transform="translate(31 146)">
+<rect x="0.5" y="0.5" width="697" height="110" rx="9" fill="#edf2f8" stroke="#cddbe9"/>
+<g transform="translate(20 29) scale(0.875)">
+<rect x="0" y="0" width="48" height="48" rx="9" fill="#d8e9f5"/>
+<g stroke="#006faa" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="10" y="12" width="28" height="24" rx="4"/><path d="M16 20l4 4-4 4m8 0h7"/></g></g>
+<text x="76" y="44" font-size="18" fill="#1b2a3d" font-weight="bold">联调服务器</text>
+<rect x="180" y="28" width="41" height="20" rx="4" fill="#cfe5f4"/>
+<text x="200.5" y="42" font-size="13" fill="#006faa" font-weight="bold" text-anchor="middle" font-family="Consolas">SSH</text>
+<text x="76" y="72" font-size="15" fill="#4b6078" font-family="Consolas">ops@demo.example:2222</text>
+<text x="437" y="44" font-size="13" fill="#4b6078">上次使用</text>
+<text x="437" y="72" font-size="14" fill="#1b2a3d" font-family="Consolas">2026/12/27  12:50</text>
+<path d="M660 48l7 7-7 7" stroke="#006faa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</g>
+<rect x="31.5" y="278.5" width="104" height="33" rx="6" fill="#006faa" stroke="#006faa"/>
+<text x="83.5" y="300" font-size="14" fill="#ffffff" font-weight="bold" text-anchor="middle">+ 新建 SSH</text>
+<rect x="146.5" y="278.5" width="104" height="33" rx="6" fill="#ffffff" stroke="#bbccdf"/>
+<text x="198.5" y="300" font-size="14" fill="#1b2a3d" text-anchor="middle">+ 新建 RDP</text>
+<rect x="261.5" y="278.5" width="99" height="33" rx="6" fill="#ffffff" stroke="#bbccdf"/>
+<text x="311" y="300" font-size="14" fill="#1b2a3d" text-anchor="middle">导入 / 导出</text>
+<path d="M31 334.5 L729 334.5" stroke="#d7e0ea"/>
+<text x="131.8" y="367" font-size="13" fill="#4b6078">左右分屏</text>
+<rect x="31.5" y="352.5" width="90.80000000000001" height="19" rx="4" fill="#f4f7fb" stroke="#cbd8e6"/>
+<text x="76.9" y="366" font-size="12" fill="#1b2a3d" text-anchor="middle" font-family="Consolas">Ctrl+Shift+D</text>
+<text x="369.8" y="367" font-size="13" fill="#4b6078">上下分屏</text>
+<rect x="269.5" y="352.5" width="90.80000000000001" height="19" rx="4" fill="#f4f7fb" stroke="#cbd8e6"/>
+<text x="314.9" y="366" font-size="12" fill="#1b2a3d" text-anchor="middle" font-family="Consolas">Ctrl+Shift+E</text>
+<text x="607.8" y="367" font-size="13" fill="#4b6078">终端搜索</text>
+<rect x="507.5" y="352.5" width="90.80000000000001" height="19" rx="4" fill="#f4f7fb" stroke="#cbd8e6"/>
+<text x="552.9" y="366" font-size="12" fill="#1b2a3d" text-anchor="middle" font-family="Consolas">Ctrl+Shift+F</text>
+<text x="131.8" y="396" font-size="13" fill="#4b6078">AI 诊断</text>
+<rect x="31.5" y="381.5" width="90.80000000000001" height="19" rx="4" fill="#f4f7fb" stroke="#cbd8e6"/>
+<text x="76.9" y="395" font-size="12" fill="#1b2a3d" text-anchor="middle" font-family="Consolas">Ctrl+Shift+A</text>
+<text x="396.4" y="396" font-size="13" fill="#4b6078">复制与粘贴</text>
+<rect x="269.5" y="381.5" width="117.4" height="19" rx="4" fill="#f4f7fb" stroke="#cbd8e6"/>
+<text x="328.2" y="395" font-size="12" fill="#1b2a3d" text-anchor="middle" font-family="Consolas">Ctrl+Shift+C / V</text>
+<text x="581.2" y="396" font-size="13" fill="#4b6078">切换标签</text>
+<rect x="507.5" y="381.5" width="64.2" height="19" rx="4" fill="#f4f7fb" stroke="#cbd8e6"/>
+<text x="539.6" y="395" font-size="12" fill="#1b2a3d" text-anchor="middle" font-family="Consolas">Ctrl+Tab</text>
+<text x="131.8" y="425" font-size="13" fill="#4b6078">关闭当前窗格</text>
+<rect x="31.5" y="410.5" width="90.80000000000001" height="19" rx="4" fill="#f4f7fb" stroke="#cbd8e6"/>
+<text x="76.9" y="424" font-size="12" fill="#1b2a3d" text-anchor="middle" font-family="Consolas">Ctrl+Shift+W</text>
+</g>
+</svg>

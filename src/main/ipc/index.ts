@@ -70,7 +70,10 @@ import {
   createConversation,
   deleteConversation,
   getHistory,
-  listConversations
+  getMessagePage,
+  listConversations,
+  listConversationsPage,
+  searchConversations
 } from '../ai/history'
 import { getSettings, settingsEvents, updateSettings } from '../store/settings'
 import {
@@ -879,7 +882,8 @@ export function registerIpc(
             : undefined,
         prompt: typeof o.prompt === 'string' ? o.prompt : '',
         analyzeOnly: o.analyzeOnly === true,
-        terminalId: typeof o.terminalId === 'string' && o.terminalId.trim() ? o.terminalId.trim() : undefined
+        terminalId: typeof o.terminalId === 'string' && o.terminalId.trim() ? o.terminalId.trim() : undefined,
+        requireConversation: o.requireConversation === true
       }
       return agentRunner.start(input)
     },
@@ -918,6 +922,9 @@ export function registerIpc(
     },
     [IPC.aiHistoryClear]: (payload) => clearHistory(payload),
     [IPC.aiConversations]: (payload) => listConversations(payload),
+    [IPC.aiConversationPage]: (payload) => listConversationsPage(payload),
+    [IPC.aiConversationSearch]: (payload) => searchConversations(payload),
+    [IPC.aiMessagePage]: (payload) => getMessagePage(payload),
     [IPC.aiConversationCreate]: (payload) => {
       if (!payload || typeof payload !== 'object') throw new Error('无效的对话参数')
       const o = payload as Record<string, unknown>

@@ -17,6 +17,7 @@ const DEFAULTS: AppSettings = {
   terminalLogDir: '',
   terminalLogStripAnsi: true,
   aiSaveHistory: true,
+  restoreWorkspace: false,
   mcpEnabled: false,
   mcpPort: 18450
 }
@@ -71,6 +72,7 @@ export function getSettings(): AppSettings {
   const terminalLogDir = readSetting('terminalLogDir')
   const terminalLogStripAnsi = readSetting('terminalLogStripAnsi')
   const aiSaveHistory = readSetting('aiSaveHistory')
+  const restoreWorkspace = readSetting('restoreWorkspace')
   const mcpEnabled = readSetting('mcpEnabled')
   const mcpPortRaw = readSetting('mcpPort')
   const parsedMcpPort = mcpPortRaw ? Number(mcpPortRaw) : NaN
@@ -97,6 +99,7 @@ export function getSettings(): AppSettings {
     terminalLogDir: terminalLogDir && terminalLogDir.trim() ? terminalLogDir.trim() : '',
     terminalLogStripAnsi: terminalLogStripAnsi !== 'false',
     aiSaveHistory: aiSaveHistory !== 'false',
+    restoreWorkspace: restoreWorkspace === 'true',
     mcpEnabled: mcpEnabled === 'true',
     mcpPort
   }
@@ -120,6 +123,7 @@ const SETTINGS_KEYS: readonly (keyof AppSettingsPatch)[] = [
   'terminalLogDir',
   'terminalLogStripAnsi',
   'aiSaveHistory',
+  'restoreWorkspace',
   'mcpEnabled',
   'mcpPort'
 ]
@@ -184,6 +188,10 @@ export function updateSettings(payload: unknown): AppSettings {
   if (patch.aiSaveHistory !== undefined) {
     if (typeof patch.aiSaveHistory !== 'boolean') throw new Error('无效的 AI 对话历史保存设置')
     writes.push({ key: 'aiSaveHistory', value: patch.aiSaveHistory ? 'true' : 'false' })
+  }
+  if (patch.restoreWorkspace !== undefined) {
+    if (typeof patch.restoreWorkspace !== 'boolean') throw new Error('无效的工作区恢复设置')
+    writes.push({ key: 'restoreWorkspace', value: patch.restoreWorkspace ? 'true' : 'false' })
   }
   if (patch.mcpEnabled !== undefined) {
     if (typeof patch.mcpEnabled !== 'boolean') throw new Error('无效的 MCP 服务开关设置')

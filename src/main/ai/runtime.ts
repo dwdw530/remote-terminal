@@ -7,6 +7,7 @@ import { createAiFetch } from './http'
 import { executeTool } from './tools'
 import {
   appendMessage,
+  conversationExists,
   ensureConversation,
   listConversationMessages,
   setHistoryDbProvider
@@ -55,6 +56,7 @@ setAgentRunnerProductionDeps({
   listConversationMessages: (conversationId) => listConversationMessages(conversationId),
   appendMessage,
   shouldSaveHistory: () => getSettings().aiSaveHistory,
+  conversationExists: (sessionId, conversationId) => conversationExists(sessionId, conversationId),
   getMonitorSnapshot: async (sessionId, refresh) =>
     monitorSnapshotProvider ? monitorSnapshotProvider(sessionId, refresh) : null,
   getSessionNetworkContext: (sessionId) =>
@@ -63,4 +65,10 @@ setAgentRunnerProductionDeps({
   getLanguage: currentLanguage
 })
 
-export { agentRunner, listAuditLog, recoverInterruptedRuns }
+export {
+  agentRunner,
+  conversationExists,
+  listAuditLog,
+  listConversationMessages,
+  recoverInterruptedRuns
+}

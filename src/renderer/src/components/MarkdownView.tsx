@@ -5,6 +5,36 @@ interface MarkdownViewProps {
   text: string
   onFillTerminal?: (code: string) => void
   className?: string
+  /** Optional literal keyword to highlight in text nodes (case-insensitive). */
+  highlight?: string
+}
+
+/** Splits plain text into highlighted and non-highlighted text nodes; never builds HTML. */
+export function highlightTextNodes(
+  text: string,
+  query: string | undefined,
+  keyPrefix: string
+): ReactNode[] {
+  const term = (query ?? '').trim()
+  if (!term) return [text]
+  const lowerText = text.toLowerCase()
+  const lowerTerm = term.toLowerCase()
+  const nodes: ReactNode[] = []
+  let start = 0
+  let seq = 0
+  let idx = lowerText.indexOf(lowerTerm, start)
+  while (idx !== -1) {
+    if (idx > start) nodes.push(text.slice(start, idx))
+    nodes.push(
+      <mark key={`${keyPrefix}-hl-${seq++}`} className="md-hit">
+        {text.slice(idx, idx + term.length)}
+      </mark>
+    )
+    start = idx + term.length
+    idx = lowerText.indexOf(lowerTerm, start)
+  }
+  if (start < text.length) nodes.push(text.slice(start))
+  return nodes.length > 0 ? nodes : [text]
 }
 
 type Block =
@@ -115,14 +145,14 @@ export function parseMarkdownBlocks(input: string): Block[] {
 }
 
 /** Renders inline code (`...`) and bold (**...**) into React text nodes. */
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(text: string, keyPrefix: string, highlight?: string): ReactNode[] {
   const nodes: ReactNode[] = []
   let buffer = ''
   let i = 0
   let seq = 0
   const flush = (): void => {
     if (buffer) {
-      nodes.push(buffer)
+      nodes.push(...highlightTextNodes(buffer, highlight, `${keyPrefix}-txt-${seq++}`))
       buffer = ''
     }
   }
@@ -133,7 +163,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
         flush()
         nodes.push(
           <code key={`${keyPrefix}-code-${seq++}`} className="md-inline-code">
-            {text.slice(i + 1, end)}
+            {highlightTextNodes(text.slice(i + 1, end), highlight, `${keyPrefix}-ic-${seq}`)}
           </code>
         )
         i = end + 1
@@ -147,7 +177,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
         const inner = text.slice(i + 2, end)
         nodes.push(
           <strong key={`${keyPrefix}-bold-${seq++}`}>
-            {renderInline(inner, `${keyPrefix}-bold-${seq}`)}
+            {renderInline(inner, `${keyPrefix}-bold-${seq}`, highlight)}
           </strong>
         )
         i = end + 2
@@ -164,11 +194,13 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 function CodeBlock({
   lang,
   code,
-  onFillTerminal
+  onFillTerminal,
+  highlight
 }: {
   lang: string
   code: string
   onFillTerminal?: (code: string) => void
+  highlight?: string
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
   const copy = async (): Promise<void> => {
@@ -201,7 +233,7 @@ function CodeBlock({
         </div>
       </div>
       <pre className="md-code-pre mono">
-        <code>{code}</code>
+        <code>{highlightTextNodes(code, highlight, 'code')}</code>
       </pre>
     </div>
   )
@@ -214,7 +246,8 @@ function CodeBlock({
 export function MarkdownView({
   text,
   onFillTerminal,
-  className
+  className,
+  highlight
 }: MarkdownViewProps): React.JSX.Element {
   const blocks = parseMarkdownBlocks(text)
   return (
@@ -228,11 +261,12 @@ export function MarkdownView({
               lang={block.lang}
               code={block.code}
               onFillTerminal={onFillTerminal}
+              highlight={highlight}
             />
           )
         }
         if (block.kind === 'heading') {
-          const content = renderInline(block.text, key)
+          const content = renderInline(block.text, key, highlight)
           if (block.level === 1) return <h1 key={key}>{content}</h1>
           if (block.level === 2) return <h2 key={key}>{content}</h2>
           if (block.level === 3) return <h3 key={key}>{content}</h3>
@@ -242,7 +276,9 @@ export function MarkdownView({
           return (
             <ul key={key}>
               {block.items.map((item, itemIdx) => (
-                <li key={`${key}-li-${itemIdx}`}>{renderInline(item, `${key}-li-${itemIdx}`)}</li>
+                <li key={`${key}-li-${itemIdx}`}>
+                  {renderInline(item, `${key}-li-${itemIdx}`, highlight)}
+                </li>
               ))}
             </ul>
           )
@@ -251,7 +287,9 @@ export function MarkdownView({
           return (
             <ol key={key}>
               {block.items.map((item, itemIdx) => (
-                <li key={`${key}-li-${itemIdx}`}>{renderInline(item, `${key}-li-${itemIdx}`)}</li>
+                <li key={`${key}-li-${itemIdx}`}>
+                  {renderInline(item, `${key}-li-${itemIdx}`, highlight)}
+                </li>
               ))}
             </ol>
           )
@@ -260,7 +298,9 @@ export function MarkdownView({
           return (
             <blockquote key={key}>
               {block.lines.map((line, lineIdx) => (
-                <div key={`${key}-q-${lineIdx}`}>{renderInline(line, `${key}-q-${lineIdx}`)}</div>
+                <div key={`${key}-q-${lineIdx}`}>
+                  {renderInline(line, `${key}-q-${lineIdx}`, highlight)}
+                </div>
               ))}
             </blockquote>
           )
@@ -269,7 +309,7 @@ export function MarkdownView({
           <p key={key}>
             {block.lines.map((line, lineIdx) => (
               <span key={`${key}-l-${lineIdx}`}>
-                {renderInline(line, `${key}-l-${lineIdx}`)}
+                {renderInline(line, `${key}-l-${lineIdx}`, highlight)}
                 {lineIdx < block.lines.length - 1 ? <br /> : null}
               </span>
             ))}

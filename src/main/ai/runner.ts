@@ -113,8 +113,10 @@ export interface AgentRunnerDeps {
     role: AiHistoryMessage['role'],
     content: string,
     reasoning?: string | null
-  ) => void
+  ) => AiHistoryMessage | null | void
   shouldSaveHistory?: () => boolean
+  /** Returns true when the conversation exists and belongs to the given host. */
+  conversationExists?: (sessionId: string, conversationId: string) => boolean
   createFetch?: (proxyMode: AiProxyMode, proxyUrl: string) => FetchLike
   getMonitorSnapshot?: (
     sessionId: string,
@@ -450,6 +452,7 @@ interface ActiveRun {
   startedAt: number
   endedAt?: number
   timer?: NodeJS.Timeout
+  userMessageId?: number | null
 }
 
 export class AgentRunner extends EventEmitter {
@@ -509,6 +512,7 @@ export class AgentRunner extends EventEmitter {
         inj.listConversationMessages ?? prod?.listConversationMessages ?? (() => []),
       appendMessage: inj.appendMessage ?? prod?.appendMessage ?? (() => undefined),
       shouldSaveHistory: inj.shouldSaveHistory ?? prod?.shouldSaveHistory,
+      conversationExists: inj.conversationExists ?? prod?.conversationExists,
       createFetch: inj.createFetch ?? prod?.createFetch,
       getMonitorSnapshot: inj.getMonitorSnapshot ?? prod?.getMonitorSnapshot,
       getSessionNetworkContext:
@@ -566,6 +570,28 @@ export class AgentRunner extends EventEmitter {
 
     const runId = randomUUID()
     const persistHistory = deps.shouldSaveHistory ? deps.shouldSaveHistory() : true
+    const requestedConversationId =
+      typeof input.conversationId === 'string' && input.conversationId.trim()
+        ? input.conversationId.trim()
+        : ''
+    // Explicit continuation from history must never silently fall back to another
+    // conversation: validate ownership and existence before creating a run.
+    if (input.requireConversation && requestedConversationId) {
+      if (!persistHistory) {
+        throw new Error(this.tr('已关闭对话历史保存，无法继续该历史对话'))
+      }
+      let exists = false
+      try {
+        exists = deps.conversationExists
+          ? deps.conversationExists(input.sessionId, requestedConversationId)
+          : false
+      } catch {
+        exists = false
+      }
+      if (!exists) {
+        throw new Error(this.tr('目标对话不存在或不属于当前主机，请重新选择'))
+      }
+    }
     let conversationId = ''
     if (persistHistory) {
       try {
@@ -575,6 +601,9 @@ export class AgentRunner extends EventEmitter {
           input.conversationId
         )
       } catch {
+        if (input.requireConversation && requestedConversationId) {
+          throw new Error(this.tr('目标对话不存在或不属于当前主机，请重新选择'))
+        }
         conversationId = runId
       }
     }
@@ -595,7 +624,8 @@ export class AgentRunner extends EventEmitter {
       pendingQuestion: null,
       cwd: '/',
       pagination: new Map(),
-      startedAt: Date.now()
+      startedAt: Date.now(),
+      userMessageId: null
     }
     this.runs.set(runId, run)
     this.order.push(runId)
@@ -621,13 +651,22 @@ export class AgentRunner extends EventEmitter {
     }
     if (run.persistHistory) {
       try {
-        deps.appendMessage(run.conversationId, 'user', prompt)
+        const appended = deps.appendMessage(run.conversationId, 'user', prompt)
+        if (appended && typeof appended === 'object' && typeof appended.id === 'number') {
+          run.userMessageId = appended.id
+        }
       } catch {
         // History persistence is best-effort.
       }
     }
 
-    this.emitEvent({ type: 'run_started', runId, sessionId: run.sessionId })
+    this.emitEvent({
+      type: 'run_started',
+      runId,
+      sessionId: run.sessionId,
+      conversationId: run.conversationId || undefined,
+      userMessageId: run.userMessageId ?? null
+    })
     void this.executeRun(run)
     return this.snapshot(run)
   }
@@ -737,7 +776,8 @@ export class AgentRunner extends EventEmitter {
       pendingApproval: run.pendingApproval,
       pendingQuestion: run.pendingQuestion,
       startedAt: run.startedAt,
-      endedAt: run.endedAt
+      endedAt: run.endedAt,
+      userMessageId: run.userMessageId ?? null
     }
   }
 
@@ -810,7 +850,8 @@ export class AgentRunner extends EventEmitter {
       type: 'run_finished',
       runId: run.runId,
       status,
-      error: run.error ? this.tr(run.error) : run.error
+      error: run.error ? this.tr(run.error) : run.error,
+      conversationId: run.conversationId || undefined
     })
   }
 
@@ -892,12 +933,19 @@ export class AgentRunner extends EventEmitter {
 
         const content = result.content || assistantText.value
         const reasoning = result.reasoning || reasoningText.value
+        const finalAnswer = result.toolCalls.length === 0
+        // Persist before emitting so the renderer can reconcile by message ID.
+        const persistedAssistant =
+          finalAnswer && (content || reasoning)
+            ? this.recordAssistantMessage(run, content, reasoning)
+            : null
         if (content || reasoning) {
           this.emitEvent({
             type: 'assistant_message',
             runId: run.runId,
             text: content,
-            reasoning: reasoning || undefined
+            reasoning: reasoning || undefined,
+            messageId: persistedAssistant?.id ?? null
           })
         }
         messages.push({
@@ -906,8 +954,7 @@ export class AgentRunner extends EventEmitter {
           toolCalls: result.toolCalls.length > 0 ? result.toolCalls : undefined
         })
 
-        if (result.toolCalls.length === 0) {
-          if (content || reasoning) this.recordAssistantMessage(run, content, reasoning)
+        if (finalAnswer) {
           this.setRunStatus(run, 'completed')
           return
         }
@@ -966,13 +1013,26 @@ export class AgentRunner extends EventEmitter {
     }
   }
 
-  private recordAssistantMessage(run: ActiveRun, content: string, reasoning?: string): void {
-    if (!run.persistHistory || !run.conversationId) return
+  private recordAssistantMessage(
+    run: ActiveRun,
+    content: string,
+    reasoning?: string
+  ): AiHistoryMessage | null {
+    if (!run.persistHistory || !run.conversationId) return null
     try {
-      this.resolveDeps().appendMessage(run.conversationId, 'assistant', content, reasoning)
+      const appended = this.resolveDeps().appendMessage(
+        run.conversationId,
+        'assistant',
+        content,
+        reasoning
+      )
+      if (appended && typeof appended === 'object' && typeof appended.id === 'number') {
+        return appended
+      }
     } catch {
       // History persistence is best-effort.
     }
+    return null
   }
 
   private buildApprovalSummary(

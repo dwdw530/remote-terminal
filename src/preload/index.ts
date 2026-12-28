@@ -4,8 +4,14 @@ import { normalizeAppearanceSnapshot } from '@shared/appearance'
 import type {
   AiApprovalInput,
   AiAuditEntry,
+  AiConversationPage,
+  AiConversationPageInput,
+  AiConversationSearchInput,
+  AiConversationSearchPage,
   AiConversationSummary,
   AiHistorySnapshot,
+  AiMessagePage,
+  AiMessagePageInput,
   AppSettings,
   AppSettingsPatch,
   AppearanceStateSnapshot,
@@ -264,6 +270,15 @@ const api = {
       ipcRenderer.invoke(IPC.aiHistoryClear, sessionId),
     listConversations: (sessionId: string): Promise<Result<AiConversationSummary[]>> =>
       ipcRenderer.invoke(IPC.aiConversations, sessionId),
+    listConversationsPage: (
+      input: AiConversationPageInput
+    ): Promise<Result<AiConversationPage>> => ipcRenderer.invoke(IPC.aiConversationPage, input),
+    searchConversations: (
+      input: AiConversationSearchInput
+    ): Promise<Result<AiConversationSearchPage>> =>
+      ipcRenderer.invoke(IPC.aiConversationSearch, input),
+    getMessagePage: (input: AiMessagePageInput): Promise<Result<AiMessagePage>> =>
+      ipcRenderer.invoke(IPC.aiMessagePage, input),
     createConversation: (
       sessionId: string,
       title?: string

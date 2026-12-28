@@ -262,3 +262,28 @@ test('reset appearance patch restores six fields without touching other settings
   assert.equal(restored.mcpPort, 19000)
   assert.equal(restored.terminalLogEnabled, true)
 })
+
+test('restoreWorkspace defaults off, validates booleans and persists independently of appearance', () => {
+  setup()
+  const initial = getSettings()
+  assert.equal(initial.restoreWorkspace, false)
+  assert.equal(initial.aiSaveHistory, true)
+
+  const enabled = updateSettings({ restoreWorkspace: true })
+  assert.equal(enabled.restoreWorkspace, true)
+  // Other settings remain untouched.
+  assert.equal(enabled.aiSaveHistory, true)
+  assert.equal(enabled.themeMode, initial.themeMode)
+
+  // Invalid values are rejected without partial writes.
+  assert.throws(() => updateSettings({ restoreWorkspace: 'true' }), /无效的工作区恢复设置/)
+  assert.throws(
+    () => updateSettings({ themeMode: 'light', restoreWorkspace: 1 }),
+    /无效的工作区恢复设置/
+  )
+  assert.equal(getSettings().restoreWorkspace, true)
+  assert.equal(getSettings().themeMode, initial.themeMode)
+
+  const disabled = updateSettings({ restoreWorkspace: false })
+  assert.equal(disabled.restoreWorkspace, false)
+})

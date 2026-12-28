@@ -11,6 +11,8 @@ interface MonitorPanelProps {
   sessions: SessionRecord[]
   states: Record<string, ConnectionState>
   preferredSessionId: string | null
+  /** Sessions whose only restored pane is still waiting for a manual connect. */
+  pendingOnlySessionIds?: string[]
   menuTarget?: { id: string } | null
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
@@ -176,12 +178,17 @@ export function MonitorPanel({
   sessions,
   states,
   preferredSessionId,
+  pendingOnlySessionIds,
   menuTarget,
   onClose,
   onNotice
 }: MonitorPanelProps): React.JSX.Element {
   useLanguage()
   const sshSessions = useMemo(() => sessions.filter((s) => s.type === 'ssh'), [sessions])
+  const pendingOnlySet = useMemo(
+    () => new Set(pendingOnlySessionIds ?? []),
+    [pendingOnlySessionIds]
+  )
   const [selectedSessionId, setSelectedSessionId] = useState('')
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null)
   const [height, setHeight] = useState(400)
@@ -220,9 +227,9 @@ export function MonitorPanel({
         return preferredSessionId
       }
       if (sshSessions.some((s) => s.id === current)) return current
-      return sshSessions[0]?.id || ''
+      return (sshSessions.find((s) => !pendingOnlySet.has(s.id)) ?? sshSessions[0])?.id || ''
     })
-  }, [preferredSessionId, sshSessions])
+  }, [preferredSessionId, sshSessions, pendingOnlySet])
 
   useEffect(() => {
     if (menuTarget) setSelectedSessionId(menuTarget.id)
@@ -238,10 +245,13 @@ export function MonitorPanel({
     return off
   }, [])
 
+  const pendingOnlySelected = Boolean(selectedSessionId && pendingOnlySet.has(selectedSessionId))
+
   // Visibility-gated subscription: only sample while visible and this drawer is open.
+  // A pending restored pane is not connected: do not subscribe and never auto-connect.
   useEffect(() => {
     const sessionId = selectedSessionId
-    if (!sessionId) {
+    if (!sessionId || pendingOnlySet.has(sessionId)) {
       setSnapshot(null)
       return
     }
@@ -268,7 +278,7 @@ export function MonitorPanel({
       document.removeEventListener('visibilitychange', onVisibility)
       stop()
     }
-  }, [selectedSessionId, subscriberId])
+  }, [selectedSessionId, subscriberId, pendingOnlySet])
 
   async function handleRefresh(): Promise<void> {
     if (!selectedSessionId || refreshing) return
@@ -435,6 +445,13 @@ export function MonitorPanel({
 
       {!selectedSessionId ? (
         <div className="monitor-empty">{t('请选择一个 SSH 会话')}</div>
+      ) : pendingOnlySelected ? (
+        <div className="monitor-empty monitor-pending">
+          <div className="monitor-empty-title">{t('该窗格待连接')}</div>
+          <div className="monitor-empty-text">
+            {t('请先点击窗格中的“连接此窗格”，连接后自动开始监控。')}
+          </div>
+        </div>
       ) : showEmptyView ? (
         <div className="monitor-empty">
           {status === 'unsupported' ? (

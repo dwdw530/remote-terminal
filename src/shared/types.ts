@@ -419,6 +419,7 @@ export interface AppSettings extends AppearanceSettings {
   terminalLogDir: string
   terminalLogStripAnsi: boolean
   aiSaveHistory: boolean
+  restoreWorkspace: boolean
   mcpEnabled: boolean
   mcpPort: number
 }
@@ -599,6 +600,60 @@ export interface AiConversationSummary {
   messageCount: number
   createdAt: string
   updatedAt: string
+  /** Latest user/assistant message summary for list rows. */
+  snippet?: string
+  /** First non-empty user message used when the stored title is empty. */
+  fallbackTitle?: string
+}
+
+export interface AiConversationPageInput {
+  sessionId: string
+  cursor?: string | null
+  limit?: number
+}
+
+export interface AiConversationPage {
+  conversations: AiConversationSummary[]
+  nextCursor: string | null
+  total: number
+}
+
+export interface AiConversationSearchInput {
+  sessionId: string
+  query: string
+  cursor?: string | null
+  limit?: number
+}
+
+export interface AiConversationSearchResult extends AiConversationSummary {
+  titleMatched: boolean
+  matchMessageIds: number[]
+  matchCount: number
+  /** Snippet centered on the first matching message, or the latest message for title-only hits. */
+  snippet: string
+}
+
+export interface AiConversationSearchPage {
+  results: AiConversationSearchResult[]
+  nextCursor: string | null
+  total: number
+}
+
+export interface AiMessagePageInput {
+  sessionId: string
+  conversationId: string
+  beforeId?: number
+  afterId?: number
+  aroundId?: number
+  limit?: number
+}
+
+export interface AiMessagePage {
+  conversationId: string
+  exists: boolean
+  messages: AiHistoryMessage[]
+  hasMoreBefore: boolean
+  hasMoreAfter: boolean
 }
 
 export type AiRiskLevel = 'low' | 'medium' | 'high'
@@ -662,10 +717,22 @@ export interface AiQuestionInput {
 }
 
 export type AiRunEvent =
-  | { type: 'run_started'; runId: string; sessionId: string }
+  | {
+      type: 'run_started'
+      runId: string
+      sessionId: string
+      conversationId?: string
+      userMessageId?: number | null
+    }
   | { type: 'assistant_delta'; runId: string; text: string }
   | { type: 'assistant_reasoning_delta'; runId: string; text: string }
-  | { type: 'assistant_message'; runId: string; text: string; reasoning?: string }
+  | {
+      type: 'assistant_message'
+      runId: string
+      text: string
+      reasoning?: string
+      messageId?: number | null
+    }
   | { type: 'tool_call'; runId: string; call: AiToolCallInfo }
   | { type: 'tool_update'; runId: string; call: AiToolCallInfo }
   | { type: 'approval_request'; runId: string; request: AiApprovalRequest }
@@ -673,7 +740,13 @@ export type AiRunEvent =
   | { type: 'question_resolved'; runId: string; requestId: string }
   | { type: 'approval_resolved'; runId: string; requestId: string; decision: 'approved' | 'rejected' }
   | { type: 'plan'; runId: string; steps: AiPlanStep[] }
-  | { type: 'run_finished'; runId: string; status: AiRunStatus; error?: string }
+  | {
+      type: 'run_finished'
+      runId: string
+      status: AiRunStatus
+      error?: string
+      conversationId?: string
+    }
   | { type: 'run_error'; runId: string; message: string }
 
 export type AiRunStatus =
@@ -693,6 +766,8 @@ export interface AiSendInput {
   analyzeOnly: boolean
   /** Optional terminal whose buffer may be read by read_terminal_output. */
   terminalId?: string
+  /** Explicit history continuation: fail instead of falling back when the conversation is gone. */
+  requireConversation?: boolean
 }
 
 export interface AiTestProviderInput {
@@ -743,6 +818,8 @@ export interface AiRunSnapshot {
   pendingQuestion: AiQuestionRequest | null
   startedAt: number
   endedAt?: number
+  /** Persisted user message ID for this run when history saving succeeded. */
+  userMessageId?: number | null
 }
 
 export interface AiAuditEntry {

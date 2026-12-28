@@ -14,8 +14,14 @@ import type {
   SessionRecord
 } from '@shared/types'
 import { MarkdownView } from './MarkdownView'
+import { AgentHistoryModal } from './AgentHistoryModal'
 import { t, useLanguage } from '../i18n'
 import { useSshTarget } from '../workspace/useSshTarget'
+import {
+  conversationDisplayTitle,
+  DraftStore,
+  formatClockTime
+} from '../workspace/agentHistory'
 
 interface AgentPanelProps {
   sessions: SessionRecord[]
@@ -87,6 +93,12 @@ const approvalLabel: Record<string, string> = {
 }
 
 const PROVIDER_STORAGE_KEY = 'rt:ai:lastProviderBySession'
+const CONVERSATION_PAGE_SIZE = 30
+const CHAT_PAGE_SIZE = 30
+const BOTTOM_THRESHOLD_PX = 32
+
+/** In-memory only drafts keyed by host + conversation ID; cleared on app restart. */
+const draftStore = new DraftStore()
 
 function readProviderMemory(): Record<string, string> {
   try {
@@ -154,9 +166,7 @@ const protocolLabel: Record<AiApiProtocol, string> = {
 const OUTPUT_PAGE_CHARS = 4000
 
 function formatTime(ms: number): string {
-  const d = new Date(ms)
-  const pad = (n: number): string => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  return formatClockTime(new Date(ms).toISOString())
 }
 
 function prettyArgs(raw: string): string {
@@ -267,6 +277,46 @@ function ReasoningBlock({
   )
 }
 
+/** One turn of live feedback that may not be persisted (failed/stopped/streaming). */
+interface LiveTurn {
+  runId: string
+  sessionId: string
+  conversationId?: string
+  userMessageId?: number | null
+  prompt: string
+  startedAt: number
+  status: AiRunSnapshot['status']
+  error?: string
+  calls: AiToolCallInfo[]
+  steps: AiRunSnapshot['steps']
+  messages: Array<{ text: string; reasoning?: string; messageId?: number | null }>
+  pendingApproval: AiRunSnapshot['pendingApproval']
+  pendingQuestion: AiRunSnapshot['pendingQuestion']
+}
+
+interface ChatMessageRow {
+  key: string
+  id?: number
+  role: AiHistoryMessage['role']
+  content: string
+  reasoning?: string | null
+  createdAt: string
+  live?: boolean
+  failed?: boolean
+  error?: string
+}
+
+function historyToRow(m: AiHistoryMessage): ChatMessageRow {
+  return {
+    key: `m-${m.id}`,
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    reasoning: m.reasoning,
+    createdAt: m.createdAt
+  }
+}
+
 export function AgentPanel({
   sessions,
   states,
@@ -285,21 +335,40 @@ export function AgentPanel({
   const [prompt, setPrompt] = useState('')
   const [analyzeOnly, setAnalyzeOnly] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [showMore, setShowMore] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
   const [form, setForm] = useState<ProviderForm>(emptyProviderForm)
   const [formError, setFormError] = useState('')
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState('')
+  const injectedPromptRef = useRef<{ sessionId: string; text: string } | null>(null)
 
   const [run, setRun] = useState<AiRunSnapshot | null>(null)
-  const [runMessages, setRunMessages] = useState<Array<{ text: string; reasoning?: string }>>([])
+  const [runMessages, setRunMessages] = useState<
+    Array<{ text: string; reasoning?: string; messageId?: number | null }>
+  >([])
   const [streamText, setStreamText] = useState('')
   const [reasoningText, setReasoningText] = useState('')
   const [audit, setAudit] = useState<AiAuditEntry[]>([])
   const [history, setHistory] = useState<AiHistoryMessage[]>([])
+  const [historyHasMoreBefore, setHistoryHasMoreBefore] = useState(false)
+  const [historyHasMoreAfter, setHistoryHasMoreAfter] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
+  const [historyError, setHistoryError] = useState('')
   const [conversations, setConversations] = useState<AiConversationSummary[]>([])
   const [conversationId, setConversationId] = useState('')
+  const [liveTurn, setLiveTurn] = useState<LiveTurn | null>(null)
+  const [ephemeralTurns, setEphemeralTurns] = useState<LiveTurn[]>([])
   const [questionAnswer, setQuestionAnswer] = useState('')
   const [starting, setStarting] = useState(false)
+  const [showJump, setShowJump] = useState(false)
+  const [hasNewMessage, setHasNewMessage] = useState(false)
+  const [historyAttention, setHistoryAttention] = useState<{
+    kind: 'approval' | 'question'
+    text: string
+  } | null>(null)
+
   const running = run?.status === 'running'
   const busy = starting || running
   const { sshSessions, targetId: sessionId, setTarget: setSessionId } = useSshTarget(
@@ -309,9 +378,36 @@ export function AgentPanel({
   const [sensitiveConfirm, setSensitiveConfirm] = useState(false)
 
   const mountedRef = useRef(true)
-  const streamEndRef = useRef<HTMLDivElement | null>(null)
-  const runIdRef = useRef<string | null>(null)
+  const transcriptRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const historyButtonRef = useRef<HTMLButtonElement | null>(null)
+  const moreRef = useRef<HTMLDivElement | null>(null)
+  const runIdRef = useRef<string | null>(null)
+  const sessionIdRef = useRef('')
+  sessionIdRef.current = sessionId
+  const conversationIdRef = useRef('')
+  conversationIdRef.current = conversationId
+  const conversationsRef = useRef<AiConversationSummary[]>([])
+  conversationsRef.current = conversations
+  const historyRef = useRef<AiHistoryMessage[]>([])
+  historyRef.current = history
+  const runRef = useRef<AiRunSnapshot | null>(null)
+  runRef.current = run
+  const liveTurnRef = useRef<LiveTurn | null>(null)
+  liveTurnRef.current = liveTurn
+  const streamTextRef = useRef('')
+  streamTextRef.current = streamText
+  const reasoningTextRef = useRef('')
+  reasoningTextRef.current = reasoningText
+  const promptRef = useRef('')
+  promptRef.current = prompt
+  const conversationLoadSeqRef = useRef(0)
+  const historyLoadSeqRef = useRef(0)
+  const pendingScrollRef = useRef<{ kind: 'bottom' | 'id'; id?: number } | null>(null)
+  const prependAnchorRef = useRef<{ height: number; top: number } | null>(null)
+  const stickToBottomRef = useRef(true)
+  const userScrolledUpRef = useRef(false)
+  const composingRef = useRef(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -324,6 +420,11 @@ export function AgentPanel({
     (text: string, tone: 'info' | 'error' = 'info') => onNotice?.(text, tone),
     [onNotice]
   )
+
+  const saveCurrentDraft = useCallback((sid: string, convId: string, text: string): void => {
+    if (!sid || !convId) return
+    draftStore.set(sid, convId, text)
+  }, [])
 
   const refreshProviders = useCallback(async () => {
     const res = await window.remoteApi.ai.listProviders()
@@ -348,45 +449,184 @@ export function AgentPanel({
 
   const refreshConversations = useCallback(
     async (sid: string, preferredId?: string) => {
+      const seq = ++conversationLoadSeqRef.current
       if (!sid) {
         setConversations([])
+        conversationsRef.current = []
         setConversationId('')
         return
       }
-      const res = await window.remoteApi.ai.listConversations(sid)
-      if (!mountedRef.current || sessionIdRef.current !== sid) return
+      const res = await window.remoteApi.ai.listConversationsPage({
+        sessionId: sid,
+        cursor: null,
+        limit: CONVERSATION_PAGE_SIZE
+      })
+      if (!mountedRef.current || sessionIdRef.current !== sid || seq !== conversationLoadSeqRef.current) return
       if (!res.ok) {
         notify(res.error, 'error')
         return
       }
-      setConversations(res.data)
+      const list = res.data.conversations
+      setConversations((prev) => {
+        const selected = prev.find((c) => c.id === conversationIdRef.current)
+        const next =
+          selected && !list.some((c) => c.id === selected.id) ? [selected, ...list] : list
+        conversationsRef.current = next
+        return next
+      })
       setConversationId((cur) => {
-        if (preferredId && res.data.some((c) => c.id === preferredId)) return preferredId
-        if (cur && res.data.some((c) => c.id === cur)) return cur
-        return res.data[0]?.id ?? ''
+        if (preferredId && list.some((c) => c.id === preferredId)) return preferredId
+        // Keep a selected conversation that is merely older than this first page;
+        // never silently fall back to another conversation.
+        if (cur) return cur
+        return list[0]?.id ?? ''
       })
     },
     [notify]
   )
 
-  const refreshHistory = useCallback(async (sid: string, convId?: string) => {
+  const loadLatestHistory = useCallback(async (sid: string, convId: string): Promise<void> => {
+    const seq = ++historyLoadSeqRef.current
     if (!sid) {
       setHistory([])
+      setHistoryHasMoreBefore(false)
+      setHistoryHasMoreAfter(false)
+      setHistoryError('')
       return
     }
-    const res = await window.remoteApi.ai.history(sid, 200, convId || undefined)
-    if (sessionIdRef.current !== sid || conversationIdRef.current !== (convId ?? '')) return
-    if (res.ok && mountedRef.current) setHistory(res.data.messages)
+    setHistoryLoading(true)
+    setHistoryLoadingMore(false)
+    setHistoryError('')
+    if (!convId) {
+      setHistory([])
+      setHistoryHasMoreBefore(false)
+      setHistoryHasMoreAfter(false)
+      setHistoryLoading(false)
+      return
+    }
+    const res = await window.remoteApi.ai.getMessagePage({
+      sessionId: sid,
+      conversationId: convId,
+      limit: CHAT_PAGE_SIZE
+    })
+    if (
+      seq !== historyLoadSeqRef.current ||
+      sessionIdRef.current !== sid ||
+      conversationIdRef.current !== convId ||
+      !mountedRef.current
+    ) {
+      return
+    }
+    setHistoryLoading(false)
+    if (!res.ok) {
+      setHistory([])
+      setHistoryHasMoreBefore(false)
+      setHistoryHasMoreAfter(false)
+      setHistoryError(res.error)
+      return
+    }
+    if (!res.data.exists && convId) {
+      setHistory([])
+      setHistoryHasMoreBefore(false)
+      setHistoryHasMoreAfter(false)
+      setHistoryError(t('该对话已不存在或不属于当前主机'))
+      return
+    }
+    setHistory(res.data.messages)
+    setHistoryHasMoreBefore(res.data.hasMoreBefore)
+    setHistoryHasMoreAfter(res.data.hasMoreAfter)
   }, [])
 
-  const sessionIdRef = useRef('')
-  sessionIdRef.current = sessionId
-  const conversationIdRef = useRef('')
-  conversationIdRef.current = conversationId
+  const upsertHistoryMessages = useCallback((incoming: AiHistoryMessage[]): void => {
+    if (incoming.length === 0) return
+    setHistory((prev) => {
+      const map = new Map<number, AiHistoryMessage>()
+      for (const m of prev) map.set(m.id, m)
+      for (const m of incoming) map.set(m.id, m)
+      return [...map.values()].sort((a, b) => a.id - b.id)
+    })
+  }, [])
 
+  const scrollToBottom = useCallback((): void => {
+    const box = transcriptRef.current
+    if (!box) return
+    box.scrollTop = box.scrollHeight
+    stickToBottomRef.current = true
+    userScrolledUpRef.current = false
+    setShowJump(false)
+    setHasNewMessage(false)
+  }, [])
+
+  // Keep the latest turn in view after the user explicitly sends a prompt,
+  // but never yank a reader who scrolled up or selected text.
+  useEffect(() => {
+    if (!stickToBottomRef.current) return
+    const box = transcriptRef.current
+    if (!box) return
+    box.scrollTop = box.scrollHeight
+  }, [history.length, liveTurn?.messages.length])
+
+  const handleTranscriptScroll = useCallback((): void => {
+    const box = transcriptRef.current
+    if (!box) return
+    const near = box.scrollHeight - box.clientHeight - box.scrollTop <= BOTTOM_THRESHOLD_PX
+    stickToBottomRef.current = near
+    if (near) {
+      userScrolledUpRef.current = false
+      setShowJump(false)
+      setHasNewMessage(false)
+    } else {
+      userScrolledUpRef.current = true
+      setShowJump(true)
+    }
+  }, [])
+
+  const handleTranscriptSelect = useCallback((): void => {
+    const selection = window.getSelection()
+    if (selection && !selection.isCollapsed) {
+      stickToBottomRef.current = false
+      userScrolledUpRef.current = true
+      setShowJump(true)
+    }
+  }, [])
+
+  // Apply pending scroll intents after messages render.
+  useLayoutEffect(() => {
+    const box = transcriptRef.current
+    if (!box) return
+    const anchor = prependAnchorRef.current
+    if (anchor) {
+      prependAnchorRef.current = null
+      box.scrollTop = box.scrollHeight - anchor.height + anchor.top
+      return
+    }
+    const intent = pendingScrollRef.current
+    if (!intent) {
+      // Follow live output only while the reader is already at the bottom.
+      if (stickToBottomRef.current) box.scrollTop = box.scrollHeight
+      return
+    }
+    pendingScrollRef.current = null
+    if (intent.kind === 'bottom') {
+      box.scrollTop = box.scrollHeight
+      return
+    }
+    if (intent.id !== undefined) {
+      const target = box.querySelector(`[data-msg-id="${intent.id}"]`) as HTMLElement | null
+      if (target) {
+        box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top - 12
+      }
+    }
+  }, [history, liveTurn, run, streamText, runMessages])
+
+  // Provider setup
   useEffect(() => {
     void refreshProviders()
     void refreshAudit()
+  }, [refreshProviders, refreshAudit])
+
+  // Run event stream (single subscription; callbacks use refs to stay fresh).
+  useEffect(() => {
     const off = window.remoteApi.ai.onRunEvent((event: AiRunEvent) => {
       if (!mountedRef.current) return
       const activeId = runIdRef.current
@@ -394,46 +634,124 @@ export function AgentPanel({
         runIdRef.current = event.runId
       }
       if (activeId && 'runId' in event && event.runId !== activeId) return
+
+      const currentLive = liveTurnRef.current
+      const patchLive = (patch: Partial<LiveTurn>): void => {
+        setLiveTurn((prev) => {
+          if (!prev) return prev
+          return { ...prev, ...patch }
+        })
+      }
+      // Keep finished non-completed turns visible alongside persisted history.
+      const archiveCurrentLive = (): void => {
+        const prev = liveTurnRef.current
+        if (!prev || prev.status === 'running') return
+        if (!prev.error && prev.messages.length === 0 && prev.calls.length === 0) return
+        setEphemeralTurns((list) =>
+          list.some((item) => item.runId === prev.runId) ? list : [...list.slice(-19), prev]
+        )
+      }
+      const noteNewContent = (): void => {
+        if (!stickToBottomRef.current) {
+          setHasNewMessage(true)
+          setShowJump(true)
+        }
+      }
+
       switch (event.type) {
-        case 'run_started':
+        case 'run_started': {
+          archiveCurrentLive()
+          const snap = runRef.current
+          setLiveTurn({
+            runId: event.runId,
+            sessionId: event.sessionId,
+            conversationId: event.conversationId ?? snap?.conversationId,
+            userMessageId: event.userMessageId ?? null,
+            prompt: snap?.prompt ?? promptRef.current,
+            startedAt: snap?.startedAt ?? Date.now(),
+            status: 'running',
+            calls: snap?.calls ?? [],
+            steps: snap?.steps ?? [],
+            messages: [],
+            pendingApproval: null,
+            pendingQuestion: null
+          })
           setRunMessages([])
           setStreamText('')
           setReasoningText('')
           setSensitiveConfirm(false)
+          // If the run switched to another conversation ID, reload that conversation
+          // before messages arrive so persisted user messages dedupe by ID.
+          const convId = event.conversationId
+          if (convId && convId !== conversationIdRef.current) {
+            conversationIdRef.current = convId
+            setConversationId(convId)
+          }
+          if (convId) {
+            void window.remoteApi.ai
+              .getMessagePage({ sessionId: event.sessionId, conversationId: convId, limit: CHAT_PAGE_SIZE })
+              .then((r) => {
+                if (!mountedRef.current || !r.ok || !r.data.exists) return
+                if (sessionIdRef.current !== event.sessionId || conversationIdRef.current !== convId) return
+                upsertHistoryMessages(r.data.messages)
+                setHistoryHasMoreBefore(r.data.hasMoreBefore)
+                setHistoryHasMoreAfter(r.data.hasMoreAfter)
+              })
+          }
           void window.remoteApi.ai.getRun(event.runId).then((r) => {
             if (r.ok && r.data && mountedRef.current) setRun(r.data)
           })
           break
+        }
         case 'assistant_delta':
           setStreamText((prev) => prev + event.text)
+          noteNewContent()
           break
         case 'assistant_reasoning_delta':
           setReasoningText((prev) => prev + event.text)
+          noteNewContent()
           break
         case 'assistant_message':
           if (event.text || event.reasoning) {
             setRunMessages((prev) => [
               ...prev,
-              { text: event.text, reasoning: event.reasoning }
+              { text: event.text, reasoning: event.reasoning, messageId: event.messageId ?? null }
             ])
           }
+          if (currentLive) {
+            patchLive({
+              messages: [
+                ...currentLive.messages,
+                { text: event.text, reasoning: event.reasoning, messageId: event.messageId ?? null }
+              ]
+            })
+          }
+          noteNewContent()
           setStreamText('')
           setReasoningText('')
           break
         case 'tool_call':
-        case 'tool_update':
-          setRun((prev) => {
-            if (!prev) return prev
-            const calls = prev.calls.slice()
-            const idx = calls.findIndex((c) => c.toolCallId === event.call.toolCallId)
-            if (idx === -1) calls.push(event.call)
-            else calls[idx] = event.call
-            return { ...prev, calls }
-          })
+        case 'tool_update': {
+          const applyCalls = (calls: AiToolCallInfo[]): AiToolCallInfo[] => {
+            const next = calls.slice()
+            const idx = next.findIndex((c) => c.toolCallId === event.call.toolCallId)
+            if (idx === -1) next.push(event.call)
+            else next[idx] = event.call
+            return next
+          }
+          setRun((prev) => (prev ? { ...prev, calls: applyCalls(prev.calls) } : prev))
+          setLiveTurn((prev) => (prev ? { ...prev, calls: applyCalls(prev.calls) } : prev))
+          noteNewContent()
           break
+        }
         case 'approval_request':
           setSensitiveConfirm(false)
           setRun((prev) => (prev ? { ...prev, pendingApproval: event.request } : prev))
+          patchLive({ pendingApproval: event.request })
+          setHistoryAttention({
+            kind: 'approval',
+            text: t('当前任务有新的审批等待处理。')
+          })
           break
         case 'approval_resolved':
           setRun((prev) =>
@@ -441,10 +759,21 @@ export function AgentPanel({
               ? { ...prev, pendingApproval: null }
               : prev
           )
+          setLiveTurn((prev) =>
+            prev && prev.pendingApproval?.requestId === event.requestId
+              ? { ...prev, pendingApproval: null }
+              : prev
+          )
+          setHistoryAttention((prev) => (prev?.kind === 'approval' ? null : prev))
           break
         case 'question_request':
           setQuestionAnswer('')
           setRun((prev) => (prev ? { ...prev, pendingQuestion: event.request } : prev))
+          patchLive({ pendingQuestion: event.request })
+          setHistoryAttention({
+            kind: 'question',
+            text: t('当前任务有新的追问等待回答。')
+          })
           break
         case 'question_resolved':
           setRun((prev) =>
@@ -452,11 +781,18 @@ export function AgentPanel({
               ? { ...prev, pendingQuestion: null }
               : prev
           )
+          setLiveTurn((prev) =>
+            prev && prev.pendingQuestion?.requestId === event.requestId
+              ? { ...prev, pendingQuestion: null }
+              : prev
+          )
+          setHistoryAttention((prev) => (prev?.kind === 'question' ? null : prev))
           break
         case 'plan':
           setRun((prev) => (prev ? { ...prev, steps: event.steps } : prev))
+          patchLive({ steps: event.steps })
           break
-        case 'run_finished':
+        case 'run_finished': {
           setRun((prev) =>
             prev
               ? {
@@ -469,17 +805,103 @@ export function AgentPanel({
                 }
               : prev
           )
+          setLiveTurn((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: event.status,
+                  error: event.error,
+                  pendingApproval: null,
+                  pendingQuestion: null
+                }
+              : prev
+          )
+          setHistoryAttention(null)
+          // Preserve partial output from a stopped/failed stream as live feedback.
+          if (event.status === 'cancelled' || event.status === 'failed') {
+            const partial = streamTextRef.current
+            const partialReasoning = reasoningTextRef.current
+            if (partial || partialReasoning) {
+              setLiveTurn((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      messages: [
+                        ...prev.messages,
+                        { text: partial, reasoning: partialReasoning || undefined, messageId: null }
+                      ]
+                    }
+                  : prev
+              )
+            }
+          }
           setStreamText('')
           setReasoningText('')
           runIdRef.current = null
           void refreshAudit()
-          void refreshConversations(sessionIdRef.current, conversationIdRef.current || undefined)
-          void refreshHistory(sessionIdRef.current, conversationIdRef.current || undefined)
+          const sid = event.conversationId ? sessionIdRef.current : sessionIdRef.current
+          const conv = event.conversationId ?? conversationIdRef.current
+          if (sid) {
+            void refreshConversations(sid, conv || undefined)
+            if (conv) {
+              const seq = ++historyLoadSeqRef.current
+              void window.remoteApi.ai
+                .getMessagePage({ sessionId: sid, conversationId: conv, limit: CHAT_PAGE_SIZE })
+                .then((res) => {
+                  if (
+                    !mountedRef.current ||
+                    seq !== historyLoadSeqRef.current ||
+                    sessionIdRef.current !== sid ||
+                    conversationIdRef.current !== conv
+                  ) {
+                    return
+                  }
+                  if (res.ok && res.data.exists) {
+                    const fetched = res.data.messages
+                    setHistory((prev) => {
+                      const map = new Map<number, AiHistoryMessage>()
+                      for (const m of prev) map.set(m.id, m)
+                      for (const m of fetched) map.set(m.id, m)
+                      return [...map.values()].sort((a, b) => a.id - b.id)
+                    })
+                    setHistoryHasMoreAfter(res.data.hasMoreAfter)
+                    setHistoryHasMoreBefore((prev) => {
+                      const oldestFetched = fetched[0]?.id
+                      const oldestExisting = historyRef.current[0]?.id
+                      if (
+                        oldestFetched !== undefined &&
+                        oldestExisting !== undefined &&
+                        oldestExisting < oldestFetched
+                      ) {
+                        return prev
+                      }
+                      return res.data.hasMoreBefore
+                    })
+                    setHistoryError('')
+                    // Drop live messages that were persisted by ID; keep unpersisted feedback.
+                    const ids = new Set(fetched.map((m) => m.id))
+                    setLiveTurn((prev) => {
+                      if (!prev) return prev
+                      const remaining = prev.messages.filter(
+                        (m) => m.messageId == null || !ids.has(m.messageId)
+                      )
+                      if (remaining.length === prev.messages.length) return prev
+                      return { ...prev, messages: remaining }
+                    })
+                  }
+                })
+            }
+          }
+          break
+        }
+        case 'run_error':
+          setRun((prev) => (prev ? { ...prev, error: event.message } : prev))
+          patchLive({ error: event.message })
           break
       }
     })
     return () => off()
-  }, [refreshAudit, refreshConversations, refreshHistory])
+  }, [refreshAudit, refreshConversations, upsertHistoryMessages])
 
   // Restore the last provider used for this session (remembered in localStorage).
   useEffect(() => {
@@ -493,11 +915,33 @@ export function AgentPanel({
   }, [sessionId, providers])
 
   // Never display the previous host's transcript under a newly selected target.
+  // Clear stale previews immediately and cancel in-flight reads; do not auto-pick
+  // another host's conversation here (refreshConversations handles the new host).
+  const prevSessionRef = useRef(sessionId)
   useLayoutEffect(() => {
+    if (prevSessionRef.current === sessionId) return
+    prevSessionRef.current = sessionId
+    historyLoadSeqRef.current += 1
+    conversationLoadSeqRef.current += 1
     setConversations([])
+    conversationsRef.current = []
     setConversationId('')
+    conversationIdRef.current = ''
     setHistory([])
+    historyRef.current = []
+    setHistoryHasMoreBefore(false)
+    setHistoryHasMoreAfter(false)
+    setHistoryError('')
     setRun(null)
+    setLiveTurn(null)
+    setStreamText('')
+    setReasoningText('')
+    setRunMessages([])
+    setShowHistory(false)
+    setHistoryAttention(null)
+    setShowMore(false)
+    setEphemeralTurns([])
+    pendingScrollRef.current = { kind: 'bottom' }
   }, [sessionId])
 
   useEffect(() => {
@@ -505,11 +949,58 @@ export function AgentPanel({
   }, [sessionId, refreshConversations])
 
   // Load persisted conversation history when the session or selected conversation changes.
+  // A live run owns the conversation while it runs (its start/finish handlers refresh history).
+  const liveRunningRef = useRef(false)
+  liveRunningRef.current = Boolean(run && run.status === 'running')
   useEffect(() => {
-    if (!run || run.sessionId !== sessionId) {
-      void refreshHistory(sessionId, conversationId || undefined)
+    if (!sessionId) {
+      setHistory([])
+      setHistoryHasMoreBefore(false)
+      setHistoryHasMoreAfter(false)
+      return
     }
-  }, [sessionId, conversationId, refreshHistory, run])
+    if (liveRunningRef.current) return
+    void loadLatestHistory(sessionId, conversationId)
+    if (!liveTurnRef.current || liveTurnRef.current.status !== 'running') {
+      setLiveTurn(null)
+      setRun(null)
+    }
+    pendingScrollRef.current = { kind: 'bottom' }
+  }, [sessionId, conversationId, loadLatestHistory])
+
+  // Restore the in-memory draft for the newly selected host/conversation.
+  const draftKeyRef = useRef('')
+  const draftSkipSaveRef = useRef(false)
+  useEffect(() => {
+    const nextKey = sessionId ? `${sessionId}::${conversationId}` : ''
+    const prevKey = draftKeyRef.current
+    const injected = injectedPromptRef.current
+    const usingInjection = Boolean(injected && injected.sessionId === sessionId)
+    if (prevKey && prevKey !== nextKey && !usingInjection) {
+      const splitAt = prevKey.indexOf('::')
+      draftStore.set(prevKey.slice(0, splitAt), prevKey.slice(splitAt + 2), promptRef.current)
+      draftSkipSaveRef.current = true
+    }
+    draftKeyRef.current = nextKey
+    if (usingInjection && injected) {
+      injectedPromptRef.current = null
+      draftSkipSaveRef.current = true
+      setPrompt(injected.text)
+      return
+    }
+    setPrompt(sessionId ? draftStore.get(sessionId, conversationId) : '')
+  }, [sessionId, conversationId])
+
+  // Track draft edits per host + conversation (skip the render that just loaded another key).
+  useEffect(() => {
+    if (!sessionId) return
+    if (draftSkipSaveRef.current) {
+      draftSkipSaveRef.current = false
+      return
+    }
+    if (draftKeyRef.current !== `${sessionId}::${conversationId}`) return
+    saveCurrentDraft(sessionId, conversationId, prompt)
+  }, [prompt, sessionId, conversationId, saveCurrentDraft])
 
   // External draft injection (e.g. terminal "AI diagnose"): switch session, fill input, focus.
   useEffect(() => {
@@ -522,8 +1013,16 @@ export function AgentPanel({
       notify(t('目标会话已删除，已取消操作'), 'error')
       return
     }
-    setSessionId(draftPrompt.sessionId)
-    setPrompt(draftPrompt.text)
+    if (draftPrompt.sessionId === sessionIdRef.current) {
+      setPrompt(draftPrompt.text)
+    } else {
+      // Preserve the current conversation draft before leaving for the new host.
+      if (sessionIdRef.current) {
+        draftStore.set(sessionIdRef.current, conversationIdRef.current, promptRef.current)
+      }
+      injectedPromptRef.current = { sessionId: draftPrompt.sessionId, text: draftPrompt.text }
+      setSessionId(draftPrompt.sessionId)
+    }
     setView('chat')
     const text = draftPrompt.text
     requestAnimationFrame(() => {
@@ -536,9 +1035,22 @@ export function AgentPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftPrompt?.id])
 
+  // Close the "more" menu on outside click or Escape.
   useEffect(() => {
-    streamEndRef.current?.scrollIntoView({ block: 'end' })
-  }, [streamText, reasoningText, run?.calls.length])
+    if (!showMore) return
+    const onDown = (e: MouseEvent): void => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) setShowMore(false)
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setShowMore(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [showMore])
 
   function resetFinishedRunView(): void {
     if (running) return
@@ -562,13 +1074,19 @@ export function AgentPanel({
       return
     }
     if (!prompt.trim()) return
+    const pendingText = prompt
     setStarting(true)
+    // Remember whether the user was at the bottom so the new turn scrolls into view.
+    stickToBottomRef.current = true
+    // A selected conversation must exist on this host; never silently fall back
+    // to another conversation if it was deleted or belongs to another host.
     const res = await window.remoteApi.ai.startRun({
       providerId,
       sessionId,
       conversationId: conversationId || undefined,
-      prompt,
+      prompt: pendingText,
       analyzeOnly,
+      requireConversation: Boolean(conversationId) && saveHistoryEnabled,
       terminalId: sessionId === preferredSessionId ? activeTerminalId ?? undefined : undefined
     })
     setStarting(false)
@@ -578,16 +1096,68 @@ export function AgentPanel({
       return
     }
     setPrompt('')
+    draftStore.clear(sessionId, conversationId)
     setStreamText('')
     setReasoningText('')
     setRunMessages([])
     if (res.data.conversationId) {
       conversationIdRef.current = res.data.conversationId
       setConversationId(res.data.conversationId)
+      if (sessionIdRef.current) draftStore.clear(sessionIdRef.current, res.data.conversationId)
     }
     runIdRef.current = res.data.runId
     setRun(res.data)
+    const previousLive = liveTurnRef.current
+    if (
+      previousLive &&
+      previousLive.status !== 'running' &&
+      previousLive.sessionId === sessionId &&
+      (previousLive.error || previousLive.messages.length > 0 || previousLive.calls.length > 0)
+    ) {
+      setEphemeralTurns((list) =>
+        list.some((item) => item.runId === previousLive.runId)
+          ? list
+          : [...list.slice(-19), previousLive]
+      )
+    }
+    setLiveTurn({
+      runId: res.data.runId,
+      sessionId: res.data.sessionId,
+      conversationId: res.data.conversationId,
+      userMessageId: res.data.userMessageId ?? null,
+      prompt: pendingText,
+      startedAt: res.data.startedAt,
+      status: 'running',
+      calls: res.data.calls,
+      steps: res.data.steps,
+      messages: [],
+      pendingApproval: null,
+      pendingQuestion: null
+    })
     setView('chat')
+    pendingScrollRef.current = { kind: 'bottom' }
+    stickToBottomRef.current = true
+    // Refresh the list/title in the background; do not wipe the just-appended turn.
+    void refreshConversations(sessionId, res.data.conversationId || conversationId || undefined)
+    void window.remoteApi.ai
+      .getMessagePage({
+        sessionId,
+        conversationId: res.data.conversationId || conversationId,
+        limit: CHAT_PAGE_SIZE
+      })
+      .then((r) => {
+        if (!mountedRef.current || !r.ok || !r.data.exists) return
+        if (sessionIdRef.current !== sessionId) return
+        if (
+          res.data.conversationId &&
+          conversationIdRef.current !== res.data.conversationId
+        ) {
+          return
+        }
+        upsertHistoryMessages(r.data.messages)
+        setHistoryHasMoreBefore(r.data.hasMoreBefore)
+        setHistoryHasMoreAfter(r.data.hasMoreAfter)
+      })
   }
 
   function applyQuickTemplate(templatePrompt: string): void {
@@ -729,7 +1299,18 @@ export function AgentPanel({
 
   async function clearChatHistory(): Promise<void> {
     if (!sessionId) return
-    if (!window.confirm(t('确认清空该会话的 AI 对话历史？'))) return
+    setShowMore(false)
+    if (busy) return
+    const hostName = sshSessions.find((s) => s.id === sessionId)?.name ?? sessionId
+    if (
+      !window.confirm(
+        t('确认清空主机“{host}”的全部 AI 对话历史？此操作会删除该主机的所有对话和消息。', {
+          host: hostName
+        })
+      )
+    ) {
+      return
+    }
     const res = await window.remoteApi.ai.clearHistory(sessionId)
     if (!mountedRef.current || sessionIdRef.current !== sessionId) return
     if (!res.ok) {
@@ -737,8 +1318,11 @@ export function AgentPanel({
       return
     }
     resetFinishedRunView()
+    setLiveTurn(null)
     setHistory([])
     setConversations([])
+    conversationsRef.current = []
+    draftStore.clearSession(sessionId)
     setConversationId('')
     notify(t('历史已清空'))
     void refreshConversations(sessionId)
@@ -746,6 +1330,11 @@ export function AgentPanel({
 
   async function createNewConversation(): Promise<void> {
     if (!sessionId) return
+    if (busy || starting) return
+    if (!saveHistoryEnabled) {
+      notify(t('已关闭对话历史保存，无法新建持久对话'), 'error')
+      return
+    }
     const res = await window.remoteApi.ai.createConversation(sessionId)
     if (!mountedRef.current || sessionIdRef.current !== sessionId) return
     if (!res.ok) {
@@ -753,33 +1342,324 @@ export function AgentPanel({
       return
     }
     resetFinishedRunView()
-    setConversations((prev) => [res.data, ...prev.filter((c) => c.id !== res.data.id)])
+    setLiveTurn(null)
+    setHistoryAttention(null)
+    setConversations((prev) => {
+      const next = [res.data, ...prev.filter((c) => c.id !== res.data.id)]
+      conversationsRef.current = next
+      return next
+    })
+    conversationIdRef.current = res.data.id
     setConversationId(res.data.id)
     setHistory([])
+    setHistoryHasMoreBefore(false)
+    setHistoryHasMoreAfter(false)
+    pendingScrollRef.current = { kind: 'bottom' }
+    requestAnimationFrame(() => textareaRef.current?.focus())
   }
 
   async function deleteCurrentConversation(): Promise<void> {
     if (!sessionId || !conversationId) return
-    if (!window.confirm(t('确认删除该对话及其消息？'))) return
+    setShowMore(false)
+    if (busy || starting) return
+    const hostName = sshSessions.find((s) => s.id === sessionId)?.name ?? sessionId
+    const conv = conversations.find((c) => c.id === conversationId)
+    const convTitle = conv ? conversationDisplayTitle(conv) : conversationId
+    if (
+      !window.confirm(
+        t('确认删除主机“{host}”中的对话“{title}”及其全部消息？', {
+          host: hostName,
+          title: convTitle
+        })
+      )
+    ) {
+      return
+    }
     const res = await window.remoteApi.ai.deleteConversation(conversationId)
     if (!mountedRef.current || sessionIdRef.current !== sessionId) return
     if (!res.ok) {
       notify(res.error, 'error')
       return
     }
+    draftStore.clear(sessionId, conversationId)
     resetFinishedRunView()
+    setLiveTurn(null)
+    setHistoryAttention(null)
     const remaining = conversations.filter((c) => c.id !== conversationId)
     setConversations(remaining)
+    conversationsRef.current = remaining
     const nextId = remaining[0]?.id ?? ''
+    conversationIdRef.current = nextId
     setConversationId(nextId)
     setHistory([])
+    setHistoryHasMoreBefore(false)
+    setHistoryHasMoreAfter(false)
     notify(t('已删除对话'))
     void refreshConversations(sessionId, nextId)
   }
 
+  async function loadOlderHistory(): Promise<void> {
+    if (!sessionId || !conversationId || historyLoadingMore) return
+    const oldest = history[0]
+    if (!oldest) return
+    const box = transcriptRef.current
+    if (box) prependAnchorRef.current = { height: box.scrollHeight, top: box.scrollTop }
+    setHistoryLoadingMore(true)
+    const seq = historyLoadSeqRef.current
+    const sid = sessionId
+    const convId = conversationId
+    const res = await window.remoteApi.ai.getMessagePage({
+      sessionId: sid,
+      conversationId: convId,
+      beforeId: oldest.id,
+      limit: CHAT_PAGE_SIZE
+    })
+    if (
+      !mountedRef.current ||
+      seq !== historyLoadSeqRef.current ||
+      sessionIdRef.current !== sid ||
+      conversationIdRef.current !== convId
+    ) {
+      prependAnchorRef.current = null
+      return
+    }
+    setHistoryLoadingMore(false)
+    if (!res.ok) {
+      prependAnchorRef.current = null
+      notify(res.error, 'error')
+      return
+    }
+    if (!res.data.exists) {
+      prependAnchorRef.current = null
+      notify(t('该对话已不存在或不属于当前主机'), 'error')
+      return
+    }
+    setHistory((prev) => {
+      const map = new Map<number, AiHistoryMessage>()
+      for (const m of prev) map.set(m.id, m)
+      for (const m of res.data.messages) map.set(m.id, m)
+      return [...map.values()].sort((a, b) => a.id - b.id)
+    })
+    setHistoryHasMoreBefore(res.data.hasMoreBefore)
+  }
+
+  async function loadNewerHistory(): Promise<void> {
+    if (!sessionId || !conversationId || historyLoadingMore) return
+    const newest = history[history.length - 1]
+    if (!newest) return
+    setHistoryLoadingMore(true)
+    const seq = historyLoadSeqRef.current
+    const sid = sessionId
+    const convId = conversationId
+    const res = await window.remoteApi.ai.getMessagePage({
+      sessionId: sid,
+      conversationId: convId,
+      afterId: newest.id,
+      limit: CHAT_PAGE_SIZE
+    })
+    if (
+      !mountedRef.current ||
+      seq !== historyLoadSeqRef.current ||
+      sessionIdRef.current !== sid ||
+      conversationIdRef.current !== convId
+    ) {
+      return
+    }
+    setHistoryLoadingMore(false)
+    if (!res.ok) {
+      notify(res.error, 'error')
+      return
+    }
+    if (!res.data.exists) {
+      notify(t('该对话已不存在或不属于当前主机'), 'error')
+      return
+    }
+    setHistory((prev) => {
+      const map = new Map<number, AiHistoryMessage>()
+      for (const m of prev) map.set(m.id, m)
+      for (const m of res.data.messages) map.set(m.id, m)
+      return [...map.values()].sort((a, b) => a.id - b.id)
+    })
+    setHistoryHasMoreAfter(res.data.hasMoreAfter)
+  }
+
+  async function switchConversation(target: AiConversationSummary): Promise<boolean> {
+    if (!sessionId || busy || starting) return false
+    if (target.sessionId !== sessionId) {
+      notify(t('目标对话不属于当前主机，请重新选择'), 'error')
+      return false
+    }
+    if (!saveHistoryEnabled) {
+      notify(t('已关闭对话历史保存，无法切换或继续历史对话'), 'error')
+      return false
+    }
+    // Re-verify ownership/existence right before switching (it may have been deleted).
+    const probe = await window.remoteApi.ai.getMessagePage({
+      sessionId,
+      conversationId: target.id,
+      limit: 1
+    })
+    if (!mountedRef.current || sessionIdRef.current !== sessionId) return false
+    if (!probe.ok || !probe.data.exists) {
+      // Keep the current conversation and draft; never fall back to another one.
+      notify(probe.ok ? t('目标对话已不存在，请重新选择') : probe.error, 'error')
+      return false
+    }
+    resetFinishedRunView()
+    setLiveTurn(null)
+    setHistoryAttention(null)
+    setConversations((prev) => {
+      const next = [target, ...prev.filter((c) => c.id !== target.id)]
+      conversationsRef.current = next
+      return next
+    })
+    setConversationId(target.id)
+    conversationIdRef.current = target.id
+    pendingScrollRef.current = { kind: 'bottom' }
+    return true
+  }
+
   const selectedSession = sshSessions.find((s) => s.id === sessionId)
   const sessionState = sessionId ? states[sessionId] ?? 'disconnected' : 'disconnected'
-  const showingRun = run && (run.sessionId === sessionId || run.status === 'running')
+  const currentConversation = conversations.find((c) => c.id === conversationId) ?? null
+  const currentTitle = currentConversation
+    ? conversationDisplayTitle(currentConversation)
+    : conversationId
+      ? t('当前对话')
+      : sessionId
+        ? t('暂无对话')
+        : t('未选择会话')
+
+  // Merge persisted history with unpersisted live feedback by message ID and run boundary.
+  const visibleMessages: ChatMessageRow[] = (() => {
+    const persistedIds = new Set(history.map((m) => m.id))
+    const rows: ChatMessageRow[] = history.map(historyToRow)
+    const appendTurn = (turn: LiveTurn): void => {
+      const userPersisted =
+        typeof turn.userMessageId === 'number' && persistedIds.has(turn.userMessageId)
+      const userBoundaryPersisted =
+        turn.status !== 'running' &&
+        typeof turn.userMessageId !== 'number' &&
+        history.some((m) => m.role === 'user' && m.content === turn.prompt)
+      if (!userPersisted && !userBoundaryPersisted) {
+        rows.push({
+          key: `live-user-${turn.runId}`,
+          role: 'user',
+          content: turn.prompt,
+          createdAt: new Date(turn.startedAt).toISOString(),
+          live: turn.status === 'running'
+        })
+      }
+      for (const msg of turn.messages) {
+        // Reconcile strictly by persisted message ID; identical text from a
+        // different turn must never be merged away.
+        if (typeof msg.messageId === 'number' && persistedIds.has(msg.messageId)) continue
+        if (msg.text || msg.reasoning) {
+          rows.push({
+            key: `live-asst-${turn.runId}-${msg.messageId ?? Math.random().toString(36).slice(2)}`,
+            role: 'assistant',
+            content: msg.text,
+            reasoning: msg.reasoning,
+            createdAt: new Date(turn.startedAt).toISOString(),
+            live: turn.status === 'running'
+          })
+        }
+      }
+      for (const call of turn.calls) {
+        const failedCall =
+          call.status === 'failed' || call.status === 'rejected' || call.status === 'cancelled'
+        if (failedCall && call.error) {
+          rows.push({
+            key: `live-call-${turn.runId}-${call.toolCallId}`,
+            role: 'tool',
+            content: `${call.name}: ${call.error}`,
+            createdAt: new Date(call.startedAt ?? turn.startedAt).toISOString(),
+            failed: true
+          })
+        }
+      }
+      if (turn.error) {
+        rows.push({
+          key: `live-error-${turn.runId}`,
+          role: 'assistant',
+          content: '',
+          createdAt: new Date(turn.startedAt).toISOString(),
+          error: turn.error
+        })
+      }
+    }
+    const turnMatches =
+      liveTurn &&
+      liveTurn.sessionId === sessionId &&
+      (!liveTurn.conversationId || liveTurn.conversationId === conversationId)
+        ? liveTurn
+        : null
+    const activeLive = turnMatches && turnMatches.status === 'running' ? turnMatches : null
+    for (const archived of ephemeralTurns) {
+      if (archived.sessionId !== sessionId) continue
+      if (archived.conversationId && archived.conversationId !== conversationId) continue
+      appendTurn(archived)
+    }
+    if (turnMatches && turnMatches.status !== 'running') {
+      appendTurn(turnMatches)
+    }
+    if (activeLive) {
+      appendTurn(activeLive)
+      if (activeLive.status === 'running' && (streamText || reasoningText)) {
+        rows.push({
+          key: `live-stream-${activeLive.runId}`,
+          role: 'assistant',
+          content: streamText,
+          reasoning: reasoningText || undefined,
+          createdAt: new Date().toISOString(),
+          live: true
+        })
+      }
+    }
+    return rows
+  })()
+
+  const showEmptyState =
+    !historyLoading &&
+    !historyError &&
+    visibleMessages.length === 0 &&
+    !(liveTurn && liveTurn.calls.length > 0) &&
+    !liveTurn?.error &&
+    ephemeralTurns.length === 0
+
+  const activeLive =
+    liveTurn && liveTurn.sessionId === sessionId ? liveTurn : null
+
+  const locked = busy
+  const lockReason: 'busy' | 'approval' | 'question' | null = activeLive?.pendingApproval || run?.pendingApproval
+    ? 'approval'
+    : activeLive?.pendingQuestion || run?.pendingQuestion
+      ? 'question'
+      : busy
+        ? 'busy'
+        : null
+
+  function handleHistoryContinue(target: AiConversationSummary): void {
+    if (busy || starting) {
+      notify(t('任务运行中，结束后可切换对话'), 'error')
+      return
+    }
+    if (!saveHistoryEnabled) {
+      notify(t('已关闭历史保存，旧记录仅供查看'), 'error')
+      return
+    }
+    if (target.sessionId !== sessionId) {
+      notify(t('目标对话不属于当前主机，请重新选择'), 'error')
+      return
+    }
+    void switchConversation(target).then((switched) => {
+      if (!switched) return
+      setShowHistory(false)
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus()
+      })
+    })
+  }
 
   return (
     <aside className="agent-panel">
@@ -1039,7 +1919,7 @@ export function AgentPanel({
         </div>
       ) : (
         <>
-          <div className="agent-toolbar">
+          <div className="agent-toolbar agent-target-bar">
             <select
               className="agent-select"
               value={providerId}
@@ -1087,261 +1967,320 @@ export function AgentPanel({
                   : t('未连接')
                 : t('未选择')}
             </span>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => void clearChatHistory()}
-              disabled={busy || !sessionId}
-              title={t('清空历史')}
-            >
-              {t('清空历史')}
-            </button>
           </div>
 
           <div className="agent-toolbar agent-conv-bar">
-            <select
-              className="agent-select"
-              value={conversationId}
-              onChange={(e) => {
-                resetFinishedRunView()
-                setConversationId(e.target.value)
-              }}
-              disabled={busy || !sessionId || conversations.length === 0}
-              title={t('历史对话')}
-            >
-              {conversations.length === 0 ? (
-                <option value="">{t('暂无对话')}</option>
-              ) : (
-                conversations.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.title || t('新对话')} ({c.messageCount})
-                  </option>
-                ))
-              )}
-            </select>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => void createNewConversation()}
-              disabled={busy || !sessionId}
-              title={t('新建对话')}
-            >
-              {t('新建对话')}
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => void deleteCurrentConversation()}
-              disabled={busy || !conversationId}
-              title={t('删除对话')}
-            >
-              {t('删除对话')}
-            </button>
+            <strong className="agent-current-title" title={currentTitle}>
+              {currentTitle}
+            </strong>
+            <div className="agent-conv-actions">
+              <button
+                ref={historyButtonRef}
+                type="button"
+                className="icon-btn agent-history-btn"
+                onClick={() => {
+                  setShowHistory(true)
+                  setHistoryAttention(null)
+                }}
+                disabled={!sessionId}
+                title={t('搜索并预览本机历史对话')}
+              >
+                {t('历史')}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => void createNewConversation()}
+                disabled={busy || !sessionId || !saveHistoryEnabled}
+                title={t('新建对话')}
+              >
+                {t('新建')}
+              </button>
+              <div className="agent-more-wrap" ref={moreRef}>
+                <button
+                  type="button"
+                  className={`icon-btn ${showMore ? 'active' : ''}`}
+                  onClick={() => setShowMore((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={showMore}
+                  title={t('更多操作')}
+                >
+                  {t('更多')}
+                </button>
+                {showMore && (
+                  <div className="agent-more-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="agent-more-item"
+                      disabled={busy || !conversationId}
+                      onClick={() => void deleteCurrentConversation()}
+                    >
+                      {t('删除对话')}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="agent-more-item danger"
+                      disabled={busy || !sessionId}
+                      onClick={() => void clearChatHistory()}
+                    >
+                      {t('清空历史')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
+          {!sessionId && sshSessions.length > 0 && (
+            <div className="agent-hint agent-select-warn">{t('请先选择目标 SSH 会话')}</div>
+          )}
+          {sessionId && sshSessions.length === 0 && (
+            <div className="agent-hint agent-select-warn">{t('目标 SSH 会话已失效，请重新选择')}</div>
+          )}
           {!saveHistoryEnabled && (
             <div className="agent-hint agent-history-off">{t('已关闭对话历史保存')}</div>
           )}
 
-          <div className="agent-transcript">
-            {!showingRun && history.length > 0 && (
-              <div className="agent-history">
-                <div className="agent-section-title">{t('对话历史')}</div>
-                {history.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`agent-msg ${m.role === 'user' ? 'user' : 'assistant'}`}
+          <div className="agent-transcript-wrap">
+            <div
+              className="agent-transcript"
+              ref={transcriptRef}
+              tabIndex={0}
+              onScroll={handleTranscriptScroll}
+              onMouseUp={handleTranscriptSelect}
+              onKeyUp={handleTranscriptSelect}
+              aria-label={t('当前对话')}
+            >
+              {historyHasMoreBefore && (
+                <div className="agent-more-row">
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    disabled={historyLoadingMore}
+                    onClick={() => void loadOlderHistory()}
                   >
-                    <div className="agent-msg-role">
-                      {m.role === 'user'
-                        ? t('你 · {time}', { time: formatTime(new Date(m.createdAt).getTime()) })
-                        : 'Agent'}
-                    </div>
-                    {m.role === 'assistant' && m.reasoning && (
-                      <ReasoningBlock text={m.reasoning} streaming={false} />
-                    )}
-                    {m.role === 'assistant' ? (
-                      <div className="agent-msg-body">
-                        <MarkdownView text={m.content} onFillTerminal={onFillTerminal} />
-                      </div>
-                    ) : (
-                      <div className="agent-msg-body">{m.content}</div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-            {!showingRun && history.length === 0 && (
-              <div className="agent-empty">
-                <p>
-                  {t(
-                    '选择一个已连接的 SSH 会话，描述排查目标，Agent 会通过独立 Exec 通道执行只读诊断命令。'
-                  )}
-                </p>
-                <p className="agent-empty-warn">
-                  {t(
-                    '写操作、服务变更、包管理、权限修改与删除行为需要逐条审批；远程输出与文件内容会被视为不可信数据，并在发送前做启发式脱敏。'
-                  )}
-                </p>
-              </div>
-            )}
-            {showingRun && run && (
-              <>
-                <div className="agent-msg user">
-                  <div className="agent-msg-role">
-                    {t('你 · {time}', { time: formatTime(run.startedAt) })}
-                  </div>
-                  <div className="agent-msg-body">{run.prompt}</div>
+                    {historyLoadingMore ? t('加载中…') : t('加载更早的消息')}
+                  </button>
                 </div>
-                {run.calls.map((call) => (
-                  <div key={call.toolCallId} className={`agent-tool-card call-${call.status}`}>
-                    <div className="agent-tool-head">
-                      <span className="agent-tool-name mono">{call.name}</span>
-                      <span className={`agent-risk risk-${call.risk}`}>
-                        {t('风险 {level}', { level: t(riskLabel[call.risk]) })}
-                      </span>
-                      <span className="agent-tag">{t(callStatusLabel[call.status])}</span>
-                      {call.approval && (
-                        <span className="agent-tag">
-                          {t('审批方式')}{' '}
-                          {approvalLabel[call.approval] ? t(approvalLabel[call.approval]) : call.approval}
+              )}
+              {historyLoading && visibleMessages.length === 0 && (
+                <div className="agent-hint">{t('正在读取对话记录…')}</div>
+              )}
+              {historyError && (
+                <div className="agent-run-error" role="alert">
+                  {historyError}{' '}
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => void loadLatestHistory(sessionId, conversationId)}
+                  >
+                    {t('重试')}
+                  </button>
+                </div>
+              )}
+              {showEmptyState && (
+                <div className="agent-empty">
+                  <p>
+                    {t(
+                      '选择一个已连接的 SSH 会话，描述排查目标，Agent 会通过独立 Exec 通道执行只读诊断命令。'
+                    )}
+                  </p>
+                  <p className="agent-empty-warn">
+                    {t(
+                      '写操作、服务变更、包管理、权限修改与删除行为需要逐条审批；远程输出与文件内容会被视为不可信数据，并在发送前做启发式脱敏。'
+                    )}
+                  </p>
+                </div>
+              )}
+              {visibleMessages.map((m) => (
+                <div
+                  key={m.key}
+                  data-msg-id={m.id}
+                  className={`agent-msg ${m.role === 'user' ? 'user' : 'assistant'} ${m.live ? 'is-live' : ''}`}
+                >
+                  <div className="agent-msg-role">
+                    {m.role === 'user'
+                      ? t('你 · {time}', { time: formatClockTime(m.createdAt) })
+                      : m.role === 'tool'
+                        ? t('工具 · {time}', { time: formatClockTime(m.createdAt) })
+                        : t('Agent · {time}', { time: formatClockTime(m.createdAt) })}
+                  </div>
+                  {m.role === 'assistant' && m.reasoning && (
+                    <ReasoningBlock text={m.reasoning} streaming={Boolean(m.live)} />
+                  )}
+                  {m.error ? (
+                    <div className="agent-run-error" role="alert">{m.error}</div>
+                  ) : m.role === 'assistant' ? (
+                    <div className="agent-msg-body">
+                      <MarkdownView text={m.content} onFillTerminal={onFillTerminal} />
+                    </div>
+                  ) : m.role === 'tool' ? (
+                    <pre className="agent-tool-raw mono">{m.content}</pre>
+                  ) : (
+                    <div className="agent-msg-body">{m.content}</div>
+                  )}
+                </div>
+              ))}
+              {activeLive && activeLive.calls.length > 0 && (
+                <div className="agent-live-calls">
+                  {activeLive.calls.map((call) => (
+                    <div key={call.toolCallId} className={`agent-tool-card call-${call.status}`}>
+                      <div className="agent-tool-head">
+                        <span className="agent-tool-name mono">{call.name}</span>
+                        <span className={`agent-risk risk-${call.risk}`}>
+                          {t('风险 {level}', { level: t(riskLabel[call.risk]) })}
                         </span>
+                        <span className="agent-tag">{t(callStatusLabel[call.status])}</span>
+                        {call.approval && (
+                          <span className="agent-tag">
+                            {t('审批方式')}{' '}
+                            {approvalLabel[call.approval] ? t(approvalLabel[call.approval]) : call.approval}
+                          </span>
+                        )}
+                      </div>
+                      <div className="agent-tool-args mono">{prettyArgs(call.arguments)}</div>
+                      {call.riskReason && <div className="agent-tool-risk-reason">{call.riskReason}</div>}
+                      {call.output && <ToolOutput key={call.toolCallId} output={call.output} />}
+                      {call.error && <div className="agent-tool-error">{call.error}</div>}
+                      {call.suggestion && (
+                        <div className="agent-tool-suggestion">
+                          {t('修复建议：{text}', { text: call.suggestion })}
+                        </div>
                       )}
                     </div>
-                    <div className="agent-tool-args mono">{prettyArgs(call.arguments)}</div>
-                    {call.riskReason && <div className="agent-tool-risk-reason">{call.riskReason}</div>}
-                    {call.output && <ToolOutput key={call.toolCallId} output={call.output} />}
-                    {call.error && <div className="agent-tool-error">{call.error}</div>}
-                    {call.suggestion && (
-                      <div className="agent-tool-suggestion">
-                        {t('修复建议：{text}', { text: call.suggestion })}
-                      </div>
-                    )}
-                  </div>
-                ))}
-                {run.steps.length > 0 && <PlanView steps={run.steps} />}
-                {runMessages.map((m, idx) => (
-                  <div key={`run-msg-${idx}`} className="agent-msg assistant">
-                    <div className="agent-msg-role">Agent</div>
-                    {m.reasoning && <ReasoningBlock text={m.reasoning} streaming={false} />}
-                    {m.text && (
-                      <div className="agent-msg-body stream">
-                        <MarkdownView text={m.text} onFillTerminal={onFillTerminal} />
-                      </div>
-                    )}
-                  </div>
-                ))}
-                {(reasoningText || streamText) && (
-                  <div className="agent-msg assistant">
-                    <div className="agent-msg-role">Agent</div>
-                    {reasoningText && (
-                      <ReasoningBlock text={reasoningText} streaming={run.status === 'running'} />
-                    )}
-                    {streamText && (
-                      <div className="agent-msg-body stream">
-                        <MarkdownView text={streamText} onFillTerminal={onFillTerminal} />
-                      </div>
-                    )}
-                  </div>
-                )}
-                {run.error && <div className="agent-run-error">{run.error}</div>}
-                {run.status !== 'running' &&
-                  !streamText &&
-                  run.error === undefined &&
-                  run.calls.length > 0 && (
-                    <div className="agent-run-finished">
-                      {t('运行结束 · {status}', { status: run.status })}
-                    </div>
-                  )}
-              </>
-            )}
-            <div ref={streamEndRef} />
-          </div>
-
-          {run?.pendingApproval && (
-            <div className="agent-approval">
-              <div className="agent-approval-head">
-                <strong>{t('需要审批')}</strong>
-                <span className={`agent-risk risk-${run.pendingApproval.risk}`}>
-                  {t('风险 {level}', { level: t(riskLabel[run.pendingApproval.risk]) })}
-                </span>
-                {run.pendingApproval.sensitive && (
-                  <span className="agent-sensitive-badge">
-                    {run.pendingApproval.sensitiveKind === 'read'
-                      ? t('敏感文件读取，需二次确认')
-                      : t('敏感路径，需二次确认')}
-                  </span>
-                )}
-              </div>
-              <div className="agent-approval-tool mono">{run.pendingApproval.toolName}</div>
-              <pre className="agent-approval-args mono">
-                {run.pendingApproval.summary ||
-                  JSON.stringify(run.pendingApproval.arguments, null, 2)}
-              </pre>
-              <div className="agent-approval-reason">{t(run.pendingApproval.reason)}</div>
-              <div className="agent-approval-actions">
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() => void resolveApproval('rejected')}
-                >
-                  {t('拒绝')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-danger btn-xs"
-                  disabled={Boolean(run.pendingApproval.sensitive) && !sensitiveConfirm}
-                  onClick={() => void resolveApproval('approved')}
-                >
-                  {t('允许执行')}
-                </button>
-              </div>
-              {run.pendingApproval.sensitive && (
-                <label className="agent-check agent-sensitive-check">
-                  <input
-                    type="checkbox"
-                    checked={sensitiveConfirm}
-                    onChange={(e) => setSensitiveConfirm(e.target.checked)}
-                  />
-                  {run.pendingApproval.sensitiveKind === 'read'
-                    ? t('我已确认要读取并发送该敏感文件内容')
-                    : t('我已确认要写入该敏感路径')}
-                </label>
-              )}
-            </div>
-          )}
-
-          {run?.pendingQuestion && (
-            <div className="agent-approval">
-              <div className="agent-approval-head">
-                <strong>{t('Agent 提问')}</strong>
-              </div>
-              <div className="agent-approval-reason">{run.pendingQuestion.question}</div>
-              {run.pendingQuestion.options.length > 0 && (
-                <div className="agent-question-options">
-                  {run.pendingQuestion.options.map((opt) => (
-                    <button
-                      key={opt}
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      onClick={() => setQuestionAnswer(opt)}
-                    >
-                      {opt}
-                    </button>
                   ))}
                 </div>
               )}
-              <div className="agent-question-input">
-                <input
-                  value={questionAnswer}
-                  onChange={(e) => setQuestionAnswer(e.target.value)}
-                  placeholder={t('输入回答…')}
-                />
-                <button type="button" className="btn-primary btn-xs" onClick={() => void submitQuestion()}>
-                  {t('回复')}
-                </button>
-              </div>
+              {activeLive && activeLive.steps.length > 0 && <PlanView steps={activeLive.steps} />}
+              {activeLive?.error && (
+                <div className="agent-run-error">{activeLive.error}</div>
+              )}
+              {activeLive &&
+                activeLive.status !== 'running' &&
+                !streamText &&
+                !activeLive.error &&
+                activeLive.calls.length > 0 && (
+                  <div className="agent-run-finished">
+                    {t('运行结束 · {status}', { status: activeLive.status })}
+                  </div>
+                )}
+              {historyHasMoreAfter && (
+                <div className="agent-more-row">
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    disabled={historyLoadingMore}
+                    onClick={() => void loadNewerHistory()}
+                  >
+                    {historyLoadingMore ? t('加载中…') : t('加载后续消息')}
+                  </button>
+                </div>
+              )}
             </div>
-          )}
+            {(showJump || hasNewMessage) && (
+              <button
+                type="button"
+                className="agent-jump-bottom"
+                onClick={() => scrollToBottom()}
+              >
+                {hasNewMessage ? t('有新消息 ↓') : t('回到底部 ↓')}
+              </button>
+            )}
+          </div>
+
+          {(run?.pendingApproval || activeLive?.pendingApproval) && (() => {
+            const req = run?.pendingApproval ?? activeLive?.pendingApproval
+            if (!req) return null
+            return (
+              <div className="agent-approval">
+                <div className="agent-approval-head">
+                  <strong>{t('需要审批')}</strong>
+                  <span className={`agent-risk risk-${req.risk}`}>
+                    {t('风险 {level}', { level: t(riskLabel[req.risk]) })}
+                  </span>
+                  {req.sensitive && (
+                    <span className="agent-sensitive-badge">
+                      {req.sensitiveKind === 'read'
+                        ? t('敏感文件读取，需二次确认')
+                        : t('敏感路径，需二次确认')}
+                    </span>
+                  )}
+                </div>
+                <div className="agent-approval-tool mono">{req.toolName}</div>
+                <pre className="agent-approval-args mono">
+                  {req.summary || JSON.stringify(req.arguments, null, 2)}
+                </pre>
+                <div className="agent-approval-reason">{t(req.reason)}</div>
+                <div className="agent-approval-actions">
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => void resolveApproval('rejected')}
+                  >
+                    {t('拒绝')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger btn-xs"
+                    disabled={Boolean(req.sensitive) && !sensitiveConfirm}
+                    onClick={() => void resolveApproval('approved')}
+                  >
+                    {t('允许执行')}
+                  </button>
+                </div>
+                {req.sensitive && (
+                  <label className="agent-check agent-sensitive-check">
+                    <input
+                      type="checkbox"
+                      checked={sensitiveConfirm}
+                      onChange={(e) => setSensitiveConfirm(e.target.checked)}
+                    />
+                    {req.sensitiveKind === 'read'
+                      ? t('我已确认要读取并发送该敏感文件内容')
+                      : t('我已确认要写入该敏感路径')}
+                  </label>
+                )}
+              </div>
+            )
+          })()}
+
+          {(run?.pendingQuestion || activeLive?.pendingQuestion) && (() => {
+            const req = run?.pendingQuestion ?? activeLive?.pendingQuestion
+            if (!req) return null
+            return (
+              <div className="agent-approval">
+                <div className="agent-approval-head">
+                  <strong>{t('Agent 提问')}</strong>
+                </div>
+                <div className="agent-approval-reason">{req.question}</div>
+                {req.options.length > 0 && (
+                  <div className="agent-question-options">
+                    {req.options.map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => setQuestionAnswer(opt)}
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="agent-question-input">
+                  <input
+                    value={questionAnswer}
+                    onChange={(e) => setQuestionAnswer(e.target.value)}
+                    placeholder={t('输入回答…')}
+                  />
+                  <button type="button" className="btn-primary btn-xs" onClick={() => void submitQuestion()}>
+                    {t('回复')}
+                  </button>
+                </div>
+              </div>
+            )
+          })()}
 
           <form className="agent-composer" onSubmit={(e) => void sendPrompt(e)}>
             <div className="agent-quick-chips">
@@ -1362,13 +2301,19 @@ export function AgentPanel({
               className="agent-input"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
+              onCompositionStart={() => {
+                composingRef.current = true
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false
+              }}
               placeholder={t(
                 '描述你的目标，例如：检查磁盘占用并找出最近写入的大日志文件… (Ctrl+Enter 发送)'
               )}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.code === 'Enter') {
                   e.preventDefault()
-                  void sendPrompt()
+                  if (!composingRef.current) void sendPrompt()
                 }
               }}
               rows={3}
@@ -1401,6 +2346,42 @@ export function AgentPanel({
             </div>
           </form>
         </>
+      )}
+
+      {showHistory && sessionId && (
+        <AgentHistoryModal
+          sessionId={sessionId}
+          hostName={selectedSession?.name ?? sessionId}
+          activeConversationId={conversationId}
+          activeConversation={currentConversation}
+          saveHistoryEnabled={saveHistoryEnabled}
+          locked={locked}
+          lockReason={lockReason}
+          attention={
+            historyAttention ??
+            (activeLive?.pendingApproval || run?.pendingApproval
+              ? { kind: 'approval' as const, text: t('当前任务有新的审批等待处理。') }
+              : activeLive?.pendingQuestion || run?.pendingQuestion
+                ? { kind: 'question' as const, text: t('当前任务有新的追问等待回答。') }
+                : null)
+          }
+          onClose={(focusInput) => {
+            setShowHistory(false)
+            requestAnimationFrame(() => {
+              if (focusInput && !locked) textareaRef.current?.focus()
+              else historyButtonRef.current?.focus({ preventScroll: true })
+            })
+          }}
+          onContinue={(target) => handleHistoryContinue(target)}
+          onReturnToTask={() => {
+            setShowHistory(false)
+            requestAnimationFrame(() => {
+              const box = transcriptRef.current
+              if (box) box.scrollTop = box.scrollHeight
+              historyButtonRef.current?.focus({ preventScroll: true })
+            })
+          }}
+        />
       )}
     </aside>
   )

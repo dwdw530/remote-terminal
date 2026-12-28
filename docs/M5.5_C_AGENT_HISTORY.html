@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Agent 历史对话 · Remote Terminal 交互原型</title>
+<style>
+  :root {
+    color-scheme:light; --bg:#edf2f8; --surface:#fff; --rail:#f7f9fc; --text:#1b2a3d;
+    --dim:#52677f; --line:#d7e0ea; --edge:#b8c7d8; --accent:#006fa8; --soft:#e1f1fb;
+    --on:#fff; --code:#122338; --code-text:#d8f1ff; --hit:#ffe29b; --hit-ink:#552d02;
+    --shadow:0 14px 44px #192e4810,0 2px 6px #192e4808;
+  }
+  :root.dark {
+    color-scheme:dark; --bg:#090c10; --surface:#0f141b; --rail:#141c27; --text:#e2e8f0;
+    --dim:#9faec3; --line:#273445; --edge:#40526c; --accent:#55c7fa; --soft:#153247;
+    --on:#082031; --code:#090e15; --code-text:#d1ecfa; --hit:#75540c; --hit-ink:#fff4ce;
+    --shadow:0 16px 52px #0005;
+  }
+  * { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:var(--edge) transparent }
+  [hidden] { display:none !important }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.55 'Segoe UI','Microsoft YaHei UI',sans-serif }
+  h1,h2,h3,p,pre { margin:0 }
+  svg { width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none }
+  button,select,textarea,input { color:inherit; font:inherit; background:var(--surface); min-width:0 }
+  button,select { display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid var(--edge); border-radius:6px; cursor:pointer; min-height:36px; padding:5px 12px; flex:none }
+  select { padding-right:4px }
+  button:hover:enabled,select:hover { color:var(--accent); background:var(--soft); border-color:var(--accent) }
+  button:active:enabled { filter:brightness(.93) }
+  button:disabled { opacity:.55; cursor:default }
+  .plain,.icon { border-color:transparent; background:transparent; padding:5px 9px }
+  .icon { width:36px; height:36px; padding:0; color:var(--dim) }
+  .primary,.primary:hover:enabled { background:var(--accent); border-color:var(--accent); color:var(--on); font-weight:600 }
+  .primary:hover:enabled { filter:brightness(.94) }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+  .row { display:flex; align-items:center; gap:10px; min-width:0 }
+  .wrap { flex-wrap:wrap }
+  .push { margin-left:auto }
+  .wide { flex:1; min-width:0 }
+  .clip { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; min-width:0 }
+  .muted,small,time { color:var(--dim); font-size:13px }
+  .blue { color:var(--accent) }
+  .demo { min-height:100dvh; padding:clamp(10px,3vh,36px) 20px 14px; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:14px }
+  .demoBar,main,.hint { width:min(1136px,100%) }
+  .brand { letter-spacing:.01em; font-size:16px; font-weight:650 }
+  .brand svg { border-radius:6px; width:30px; height:30px; background:var(--accent); color:var(--on); padding:5px; stroke-width:2 }
+  .controls { gap:6px; margin-left:auto }
+  .hint { text-align:center; font-size:13px; color:var(--dim); text-wrap:balance }
+  .frame { height:clamp(420px,calc(100dvh - 150px),800px); display:flex; flex-direction:column; min-height:0; border:1px solid var(--edge); background:var(--surface); box-shadow:var(--shadow); border-radius:12px; overflow:hidden }
+  .top { padding:12px 16px 12px 22px; border-bottom:1px solid var(--line); flex:none }
+  h1 { font-size:19px; font-weight:650 }
+  .top .blue { width:22px; height:22px }
+  .host { border-left:1px solid var(--line); padding-left:14px; margin-left:5px; font-size:13px; color:var(--dim); gap:6px }
+  .columns { display:grid; grid-template-columns:clamp(302px,32%,364px) minmax(0,1fr); flex:1; min-height:0 }
+  .rail,#detail { display:flex; flex-direction:column; min-height:0; min-width:0 }
+  .rail { background:var(--rail); border-right:1px solid var(--line) }
+  .search { margin:16px 16px 6px; padding:0 6px 0 11px; background:var(--surface); border:1px solid var(--edge); border-radius:7px; color:var(--dim); flex:none; min-height:40px }
+  .search:focus-within { border-color:var(--accent); box-shadow:0 0 0 2px var(--soft) }
+  .search input { border:none; outline:none; color:var(--text); padding:0; flex:1; height:36px }
+  .search input::placeholder { color:var(--dim) }
+  .search .icon { width:30px; height:30px }
+  #total { padding:5px 18px 4px; font-size:12px; color:var(--dim) }
+  #list { padding:0 9px 12px; overflow:auto; overscroll-behavior:contain; min-height:0 }
+  #list h3 { padding:13px 10px 5px; color:var(--dim); font-size:12px; font-weight:600 }
+  .entry { text-align:left; display:block; width:100%; margin:2px 0; padding:11px 12px; border:1px solid transparent; border-radius:7px; background:transparent }
+  .entry:hover:enabled { color:var(--text); border-color:var(--line); background:var(--surface) }
+  .entry[aria-current=true],.entry[aria-current=true]:hover { background:var(--soft); border-color:transparent; box-shadow:inset 3px 0 var(--accent) }
+  .entry strong { font-weight:600; font-size:14px }
+  .entry p { margin:5px 0 7px; font-size:13px; color:var(--dim); overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; line-height:1.55 }
+  .entry small,.entry time { font-size:12px; font-variant-numeric:tabular-nums; flex:none }
+  .entry .current { color:var(--accent); font-weight:600 }
+  .entry small svg { width:14px; height:14px }
+  .entry small .row { gap:5px }
+  mark { color:var(--hit-ink); background:var(--hit); border-radius:2px }
+  .detailHead,.bottom { padding:16px 24px; flex:none; border-bottom:1px solid var(--line) }
+  h2 { font-size:18px; line-height:1.45; margin-bottom:3px }
+  h2.title { overflow-wrap:anywhere; max-height:4.35em; overflow:auto }
+  #hits { gap:3px; font-size:13px; color:var(--dim); font-variant-numeric:tabular-nums }
+  .scroll { min-height:0; flex:1; overflow:auto; overscroll-behavior:contain; overflow-anchor:none; position:relative; padding:6px 24px 18px }
+  .scroll:focus-visible { outline-offset:-3px }
+  article { padding:12px 0; max-width:82ch; margin:auto; overflow-wrap:anywhere; font-size:15px; line-height:1.75 }
+  .by { margin-bottom:6px; font-size:13px; gap:8px }
+  .by svg { width:22px; height:22px; padding:3px; border-radius:5px; background:var(--rail); color:var(--dim) }
+  .assistant .by svg { background:var(--accent); color:var(--on) }
+  .by time { font-size:12px }
+  article p { white-space:pre-wrap }
+  article.user p { background:var(--soft); padding:10px 14px; border-radius:2px 9px 9px 9px }
+  article.match .by:after { content:'当前匹配'; font-size:12px; color:var(--accent) }
+  pre { padding:12px 16px; margin-top:10px; background:var(--code); color:var(--code-text); border-radius:7px; overflow:auto; font:14px/1.65 Consolas,monospace }
+  .more { display:flex; margin:8px auto; font-size:13px; color:var(--accent) }
+  .bottom { padding-block:12px; border-bottom:0; border-top:1px solid var(--line) }
+  .bottom .muted { flex:1 1 130px }
+  .empty { padding:28px 12px; text-align:center; margin:auto; color:var(--dim); overflow-wrap:anywhere }
+  .empty button { margin-top:14px }
+  #back { display:none }
+  #agent { width:min(100%,410px); margin:auto }
+  #agent .top,#agent .bottom { padding:12px 14px }
+  .agentBar { border-bottom:1px solid var(--line); padding:9px 12px; gap:4px }
+  #agent .scroll { padding-inline:14px }
+  #agent article { font-size:14px; padding:10px 0 }
+  #agent pre { font-size:13px; padding:10px; white-space:pre-wrap }
+  #jump { margin:2px auto 6px; color:var(--accent); font-size:13px }
+  textarea { width:100%; resize:none; border:1px solid var(--edge); border-radius:6px; padding:8px 10px; margin-bottom:4px }
+  @media (max-width:820px) {
+    .demo { padding:10px; gap:10px }
+    .frame { height:clamp(420px,calc(100dvh - 148px),800px) }
+    .columns { display:flex }
+    .rail,#detail { flex:1; border:0 }
+    #history:not(.reading) #detail,#history.reading .rail { display:none }
+    #back { display:inline-flex }
+    .detailHead,.bottom,.top { padding:10px 14px }
+    .scroll { padding-inline:16px }
+    .entry p { -webkit-line-clamp:1 }
+  }
+  @media (max-width:550px) {
+    .demoBar { gap:6px }
+    .brand { font-size:14px }
+    .brand .muted,.controls label,.host .extra { display:none }
+    .host { margin:0; padding:0; border:0 }
+    .row.top { gap:7px }
+    .top h1 { font-size:16px }
+    .detailHead { gap:6px }
+    .detailHead .wide { flex-basis:calc(100% - 55px) }
+    h2 { font-size:16px }
+    #hits { margin-left:auto }
+    .bottom .muted { font-size:12px }
+    .frame { height:clamp(400px,calc(100dvh - 136px),800px) }
+  }
+  @media (max-width:360px) {
+    .brand svg { display:none }
+    .brand { font-size:13px }
+    .bottom .muted { flex-basis:90px }
+    .frame { height:clamp(400px,calc(100dvh - 154px),800px) }
+  }
+  @media (pointer:coarse) { button,.icon,select { min-width:44px; min-height:44px } }
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;width:0;height:0">
+  <symbol id="term" viewBox="0 0 24 24"><path d="m5 6 6 6-6 6m8 0h7"/></symbol>
+  <symbol id="past" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2"/></symbol>
+  <symbol id="find" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="host" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3m-5 0h10"/></symbol>
+  <symbol id="msg" viewBox="0 0 24 24"><path d="M4 18V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-6 4Z"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="left" viewBox="0 0 24 24"><path d="m10 6-6 6 6 6M4 12h16"/></symbol>
+  <symbol id="right" viewBox="0 0 24 24"><path d="m14 6 6 6-6 6M20 12H4"/></symbol>
+  <symbol id="add" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+  <symbol id="contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/></symbol>
+  <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+</svg>
+<div class="demo">
+  <header class="demoBar row wrap">
+    <div class="brand row"><svg aria-hidden="true"><use href="#term"/></svg>Remote Terminal <span class="muted"> / 交互原型</span></div>
+    <div class="controls row">
+      <label for="scenario" class="muted">模拟状态</label>
+      <select id="scenario" aria-label="模拟状态"><option value="idle">空闲</option><option value="busy">任务运行中</option><option value="off">已关闭保存</option><option value="empty">暂无记录</option></select>
+      <button class="icon" id="theme" title="切换深浅主题" aria-label="深色主题" aria-pressed="false"><svg aria-hidden="true"><use href="#contrast"/></svg></button>
+    </div>
+  </header>
+  <main>
+    <section class="frame" id="history" aria-labelledby="historyTitle">
+      <header class="top row"><svg aria-hidden="true" class="blue"><use href="#past"/></svg><h1 id="historyTitle">历史对话</h1>
+        <span class="host row"><svg aria-hidden="true"><use href="#host"/></svg>应用节点<span class="extra">· 仅查本机记录</span></span>
+        <button class="icon push" id="close" aria-label="关闭历史，返回原对话" title="返回原对话 (Esc)"><svg aria-hidden="true"><use href="#cross"/></svg></button>
+      </header>
+      <div class="columns">
+        <aside class="rail" aria-label="对话列表">
+          <div class="search row"><svg aria-hidden="true"><use href="#find"/></svg><input id="query" aria-label="搜索对话标题或消息正文" placeholder="搜索标题或消息正文" maxlength="128" autocomplete="off" spellcheck="false" autofocus>
+            <button id="clear" class="icon" aria-label="清除搜索" hidden><svg aria-hidden="true"><use href="#cross"/></svg></button>
+          </div>
+          <div id="total" role="status"></div>
+          <div id="list"></div>
+        </aside>
+        <section id="detail" aria-label="对话预览">
+          <div class="detailHead row wrap" id="detailHead">
+            <button id="back" class="icon" aria-label="返回列表"><svg aria-hidden="true"><use href="#left"/></svg></button>
+            <div class="wide"><h2 id="title" class="title" tabindex="-1"></h2><div class="muted" id="meta"></div></div>
+            <div id="hits" class="row"><span id="which" role="status"></span>
+              <button class="icon" id="prev" aria-label="上一条匹配消息" title="上一条匹配消息"><svg aria-hidden="true"><use href="#up"/></svg></button>
+              <button class="icon" id="next" aria-label="下一条匹配消息" title="下一条匹配消息"><svg aria-hidden="true"><use href="#down"/></svg></button>
+            </div>
+          </div>
+          <div class="scroll" id="preview" tabindex="0" aria-label="只读消息正文"></div>
+          <footer id="foot" class="bottom row wrap"><span class="muted" id="note" role="status"></span><button id="resume" class="primary"><span>继续对话</span><svg aria-hidden="true"><use href="#right"/></svg></button></footer>
+        </section>
+      </div>
+    </section>
+    <section class="frame" id="agent" aria-label="Agent 主面板" hidden>
+      <header class="top row"><strong>AI Agent</strong><span class="host row">应用节点</span><span class="muted push" id="state"></span></header>
+      <div class="agentBar row"><strong id="activeTitle" class="wide clip"></strong>
+        <button class="plain blue" id="open"><svg aria-hidden="true"><use href="#past"/></svg>历史</button>
+        <button class="plain" id="new"><svg aria-hidden="true"><use href="#add"/></svg>新建</button>
+      </div>
+      <div class="scroll" id="chat" tabindex="0" aria-label="当前对话"></div>
+      <button id="jump" hidden>回到底部<svg aria-hidden="true"><use href="#down"/></svg></button>
+      <div class="bottom"><textarea id="draft" rows="2" placeholder="输入示例问题…" aria-label="示例问题"></textarea>
+        <div class="row"><span class="muted wide">示例仅在本页有效</span><button class="primary" id="send">模拟发送</button></div>
+      </div>
+    </section>
+  </main>
+  <p class="hint" id="hint">试搜「超时」或「归档起点」定位旧消息。关闭预览可返回原对话。全部为虚构数据，不连接服务器。</p>
+</div>
+<script>
+'use strict'
+const el = id => document.getElementById(id)
+const narrow = matchMedia('(max-width:820px)')
+const hint = el('hint').textContent
+const groups = ['今天', '昨天', '近 7 天', '更早']
+function node(tag, cls = '', value = '') {
+  const item = document.createElement(tag)
+  item.className = cls
+  item.textContent = value
+  return item
+}
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns,'svg')
+  const use = document.createElementNS(ns,'use')
+  svg.setAttribute('aria-hidden','true')
+  use.setAttribute('href','#' + name)
+  svg.append(use)
+  return svg
+}
+function stamp(days, time) {
+  const date = new Date()
+  date.setDate(date.getDate() - days)
+  const [hour, minute] = time.split(':').map(Number)
+  date.setHours(hour, minute, 0, 0)
+  return date
+}
+function clock(date) { return date.toTimeString().slice(0,5) }
+function dateLabel(date) { return (date.getMonth()+1) + ' 月 ' + date.getDate() + ' 日' }
+function thread(id, title, days, time, lines) {
+  const date = stamp(days,time)
+  const messages = lines.map((line,i) => ({
+    at:new Date(+date - (lines.length-i-1)*60000), user:i%2===0,
+    text:typeof line === 'string' ? line : line[0], code:Array.isArray(line) ? line[1] : ''
+  }))
+  return { id, title, date, group:days<2 ? days : days<7 ? 2 : 3, messages }
+}
+const archive = ['归档起点在哪一天？','从周一的第一批开始，保留了每天的核对记录。']
+for (let i=1;i<=103;i++) archive.push('第 ' + i + ' 批的进度如何？','第 ' + i + ' 批已完成，文件数与清单相符。')
+archive.push('汇总本周的归档结果。','本周共完成 103 批归档，全部与清单相符。')
+const threads = [
+  thread(1, '排查网关偶发超时', 0, '16:42', [
+    '下午的请求出现几次 504，集中在哪个时段？',
+    ['超时集中在 14:05 到 14:12。三个节点中，只有应用节点 B 的响应时间明显升高。', '节点       P95 延迟      504 次数\n应用 A       82 ms           0\n应用 B    3,420 ms          17\n应用 C       76 ms           0'],
+    '和上午相比，超时次数增加了多少？',
+    '上午有 2 次，下午有 17 次，增加了 15 次。建议先对照应用 B 在这七分钟内的慢请求记录。'
+  ]),
+  thread(2, '整理磁盘空间周报', 0, '11:28', ['数据盘还有多少空间？','数据盘剩余 86 GB，按近七天的增量估计还能使用约 43 天。','哪一类文件增长最快？','日志目录一周增加了 12 GB，主要来自两份轮转日志。']),
+  thread(3, '核对定时任务的运行时间', 1, '17:50', ['同步任务昨天跑完了吗？','昨晚的同步任务在 22:16 完成，用时 4 分钟，没有超时。']),
+  thread(4, '对照发布前后的内存曲线', 1, '09:36', ['发布后内存变化明显吗？','常驻内存增加约 120 MB，随后两小时保持稳定。']),
+  thread(5, '缓存节点的响应时间', 3, '15:14', ['缓存的响应有波动吗？','有两次短暂波动，峰值持续不到 30 秒，没有达到超时阈值。']),
+  thread(6, '按批次核对归档清单', 5, '20:18', archive),
+  thread(7, '整理季度容量规划中需要跟踪的指标和对应的观察周期', 13, '14:10', ['给季度容量规划列一份清单。','建议每周记录峰值连接数、磁盘增长量和请求延迟分位数。'])
+]
+let active = threads[1], picked = threads[0], shown = [], matches = [], hit = 0
+let mode = 'idle', originalScroll = null
+const drafts = new Map([[2,'把周报整理成一段简短说明。']])
+const query = () => el('query').value.trim().toLowerCase()
+const content = m => m.text + (m.code ? '\n'+m.code : '')
+const locked = () => mode === 'busy' || mode === 'off'
+const groupName = t => t.group < 2 ? groups[t.group] : dateLabel(t.date)
+function highlight(target, text, term = query()) {
+  target.replaceChildren()
+  if (!term) { target.textContent = text; return }
+  let start = 0
+  const lower = text.toLowerCase()
+  for (let i = lower.indexOf(term); i >= 0; i = lower.indexOf(term,start)) {
+    target.append(text.slice(start,i), node('mark','',text.slice(i,i+term.length)))
+    start = i + term.length
+  }
+  target.append(text.slice(start))
+}
+function matching(t) {
+  const q = query()
+  return q ? t.messages.flatMap((m,i) => content(m).toLowerCase().includes(q) ? [i] : []) : []
+}
+function listThreads() {
+  const q = query(), list = el('list')
+  el('clear').hidden = !el('query').value
+  shown = mode === 'empty' ? [] : threads.filter(t => t.title.toLowerCase().includes(q) || matching(t).length)
+  if (!shown.includes(picked)) picked = shown[0]
+  list.replaceChildren()
+  el('total').textContent = (q ? '找到 ' : '共 ') + shown.length + ' 个对话' + (locked() ? ' · 仅可查看' : '')
+  if (!shown.length) {
+    const empty = node('div','empty',mode === 'empty' ? '该主机还没有保存的对话。' : '没有匹配的对话，试试更短的关键词。')
+    if (q) {
+      const reset = node('button','more','清除搜索')
+      reset.onclick = clearQuery
+      empty.append(reset)
+    }
+    list.append(empty)
+  }
+  let group = -1
+  for (const t of shown) {
+    if (group !== t.group) {
+      group = t.group
+      list.append(node('h3','',groups[group]))
+    }
+    const button = node('button','entry')
+    button.dataset.id = t.id
+    button.title = t.title
+    button.setAttribute('aria-current',String(t === picked))
+    const head = node('span','row'), label = node('strong','wide clip')
+    highlight(label,t.title)
+    head.append(label,node('time','',t.group<2 ? clock(t.date) : dateLabel(t.date)))
+    const ids = matching(t)
+    const snippet = node('p')
+    const text = t.messages.length ? content(t.messages[ids[0] ?? t.messages.length-1]).replace(/\s+/g,' ') : '尚无消息'
+    const start = Math.max(0,text.toLowerCase().indexOf(q)-18)
+    highlight(snippet,(start ? '…' : '') + text.slice(start,start+95))
+    const foot = node('small','row'), count = node('span','row')
+    count.append(icon('msg'),t.messages.length+' 条')
+    foot.append(count)
+    if (q) foot.append(node('span','',ids.length ? ids.length+' 条匹配' : '标题匹配'))
+    if (t === active) foot.append(node('span','current push','当前对话'))
+    button.append(head,snippet,foot)
+    button.onclick = () => choose(t,true)
+    list.append(button)
+  }
+}
+function choose(t, enterDetail) {
+  picked = t
+  for (const entry of el('list').querySelectorAll('.entry')) entry.setAttribute('aria-current',String(Number(entry.dataset.id) === t.id))
+  if (enterDetail) el('history').classList.add('reading')
+  renderDetail()
+  if (enterDetail && narrow.matches) el('title').focus()
+}
+function selectedEntry() { return el('list').querySelector('[aria-current=true]') }
+function renderMessages(box,t,center = -1) {
+  const term = box === el('preview') ? query() : ''
+  const total = t.messages.length
+  let start = center < 0 ? Math.max(total-20,0) : Math.max(0,center-9)
+  let end = Math.min(total,start+20)
+  function fill(direction) {
+    const anchor = direction && box.querySelector('[data-index="'+(direction<0 ? start : end-1)+'"]')
+    const offset = anchor && anchor.getBoundingClientRect().top
+    if (direction < 0) start = Math.max(0,start-20)
+    if (direction > 0) end = Math.min(total,end+20)
+    box.replaceChildren()
+    function more(step, label) {
+      const button = node('button','more plain',label)
+      button.onclick = () => fill(step)
+      box.append(button)
+    }
+    if (start) more(-1,'加载更早的消息（还有 '+start+' 条）')
+    if (!total) box.append(node('p','empty','这是一段新对话。'))
+    for (let i=start; i<end; i++) {
+      const m = t.messages[i]
+      const article = node('article',(m.user ? 'user' : 'assistant') + (i===center ? ' match' : ''))
+      article.dataset.index = i
+      const by = node('div','row by')
+      by.append(icon(m.user ? 'person' : 'term'),node('strong','',m.user ? '你' : 'Agent'),node('time','',clock(m.at)))
+      const body = node('p')
+      highlight(body,m.text,term)
+      article.append(by,body)
+      if (m.code) {
+        const code = node('pre')
+        highlight(code,m.code,term)
+        article.append(code)
+      }
+      box.append(article)
+    }
+    if (end < total) more(1,'加载后续消息（还有 '+(total-end)+' 条）')
+    if (anchor) {
+      const same = box.querySelector('[data-index="'+anchor.dataset.index+'"]')
+      box.scrollTop += same.getBoundingClientRect().top - offset
+      box.focus({preventScroll:true})
+    } else if (center >= 0) {
+      const current = box.querySelector('.match')
+      box.scrollTop = current.offsetTop - Math.max(0,(box.clientHeight-current.offsetHeight)/2)
+    } else box.scrollTop = box.scrollHeight
+  }
+  fill(0)
+}
+function renderDetail(index = 0) {
+  el('detailHead').hidden = el('foot').hidden = !picked
+  const box = el('preview')
+  if (!picked) {
+    el('history').classList.remove('reading')
+    box.replaceChildren(node('p','empty',mode === 'empty' ? '保存的消息会显示在这里。' : '没有可预览的消息。'))
+    return
+  }
+  highlight(el('title'),picked.title)
+  el('meta').textContent = groupName(picked)+' '+clock(picked.date)+' 更新 · '+picked.messages.length+' 条消息'
+  matches = matching(picked)
+  hit = index
+  el('hits').hidden = !matches.length
+  el('which').textContent = (hit+1)+' / '+matches.length
+  el('prev').disabled = hit === 0
+  el('next').disabled = hit >= matches.length-1
+  el('note').textContent = mode === 'busy' ? '任务运行中，结束后可切换对话。' : mode === 'off' ? '已关闭历史保存，旧记录仅供查看。' : picked===active ? '正在预览当前对话' : '只读预览，原对话的草稿会保留。'
+  el('resume').disabled = locked() && picked !== active
+  el('resume').firstElementChild.textContent = picked===active ? '返回当前对话' : '继续对话'
+  renderMessages(box,picked,matches[hit])
+}
+function search() {
+  listThreads()
+  el('list').scrollTop = 0
+  renderDetail()
+}
+function clearQuery() {
+  el('query').value = ''
+  search()
+  el('query').focus()
+}
+function back() {
+  el('history').classList.remove('reading')
+  selectedEntry()?.focus({preventScroll:true})
+  selectedEntry()?.scrollIntoView({block:'nearest'})
+}
+function goChat(next, focusDraft) {
+  if (active !== next) {
+    drafts.set(active.id,el('draft').value)
+    active = next
+    el('draft').value = drafts.get(active.id) ?? ''
+    originalScroll = null
+  }
+  el('history').hidden = true
+  el('agent').hidden = false
+  el('hint').textContent = '点「历史」查找旧对话，试试切换对话后再回来查看草稿。模拟发送只更新本页。'
+  updatePanel()
+  if (mode === 'empty') el('chat').replaceChildren(node('p','empty','此示例主机还没有对话。切换到「空闲」可试用示例记录。'))
+  else if (originalScroll == null) renderMessages(el('chat'),active)
+  else el('chat').scrollTop = originalScroll
+  updateJump()
+  const focus = focusDraft && mode !== 'busy' ? el('draft') : el('open')
+  focus.focus({preventScroll:true})
+}
+function showHistory() {
+  originalScroll = el('chat').scrollTop
+  el('agent').hidden = true
+  el('history').hidden = false
+  el('history').classList.remove('reading')
+  el('hint').textContent = hint
+  picked = active
+  clearQuery()
+  selectedEntry()?.scrollIntoView({block:'nearest'})
+}
+function updatePanel() {
+  el('activeTitle').textContent = el('activeTitle').title = mode === 'empty' ? '暂无对话' : active.title
+  el('state').textContent = el('scenario').selectedOptions[0].text
+  el('draft').hidden = mode === 'empty'
+  el('new').disabled = locked() || mode === 'empty'
+  el('send').disabled = el('new').disabled || !el('draft').value.trim()
+}
+function updateJump() {
+  const box = el('chat')
+  el('jump').hidden = box.scrollHeight - box.clientHeight - box.scrollTop < 32
+}
+el('jump').onclick = () => { el('chat').scrollTop = el('chat').scrollHeight; updateJump() }
+el('chat').onscroll = updateJump
+el('draft').oninput = updatePanel
+el('new').onclick = () => {
+  const t = thread(threads.length+1,'新对话',0,clock(new Date()),[])
+  threads.unshift(t)
+  goChat(t,true)
+}
+el('send').onclick = () => {
+  const prompt = el('draft').value.trim()
+  if (!prompt || locked() || mode==='empty') return
+  if (!active.messages.length) active.title = prompt.slice(0,80)
+  active.date = new Date()
+  active.group = 0
+  active.messages.push({at:active.date,user:true,text:prompt},{at:active.date,user:false,text:'这条示例消息已加入当前对话。可以从历史中搜索刚才输入的内容。'})
+  threads.splice(threads.indexOf(active),1)
+  threads.unshift(active)
+  drafts.delete(active.id)
+  el('draft').value = ''
+  originalScroll = null
+  goChat(active,true)
+}
+el('query').oninput = search
+el('query').onkeydown = e => {
+  if (e.isComposing || !picked) return
+  if (e.key==='Enter') { e.preventDefault(); choose(picked,true); if (!narrow.matches) el('preview').focus() }
+  if (e.key==='ArrowUp' || e.key==='ArrowDown') {
+    e.preventDefault()
+    const i = shown.indexOf(picked) + (e.key==='ArrowUp' ? -1 : 1)
+    if (shown[i]) { choose(shown[i],false); selectedEntry()?.scrollIntoView({block:'nearest'}) }
+  }
+}
+el('prev').onclick = () => renderDetail(hit-1)
+el('next').onclick = () => renderDetail(hit+1)
+el('clear').onclick = clearQuery
+el('back').onclick = back
+el('resume').onclick = () => goChat(picked,true)
+el('close').onclick = () => goChat(active,false)
+el('open').onclick = showHistory
+el('scenario').onchange = () => {
+  const wasEmpty = mode === 'empty'
+  mode = el('scenario').value
+  if (wasEmpty || mode === 'empty') originalScroll = null
+  if (el('history').hidden && (wasEmpty || mode === 'empty')) goChat(active,false)
+  else if (el('history').hidden) updatePanel()
+  else search()
+}
+el('theme').onclick = () => el('theme').setAttribute('aria-pressed',String(document.documentElement.classList.toggle('dark')))
+document.addEventListener('keydown',e => {
+  if (e.isComposing || e.key!=='Escape' || el('history').hidden) return
+  if (narrow.matches && el('history').classList.contains('reading')) back()
+  else if (el('query').value) clearQuery()
+  else goChat(active,false)
+})
+narrow.onchange = () => { if (!el('history').hidden) renderDetail(hit) }
+el('draft').value = drafts.get(active.id)
+search()
+</script>
+</body>
+</html>

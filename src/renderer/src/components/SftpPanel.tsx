@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   ConflictAction,
   ConflictPolicy,
@@ -10,18 +10,33 @@ import type {
   TransferItem
 } from '@shared/types'
 import { SftpFileEditor } from './SftpFileEditor'
+import { PanelResizer } from './PanelResizer'
+import {
+  SFTP_SPLIT_DEFAULT,
+  SFTP_SPLIT_DIVIDER,
+  nextSftpSplitLeftForKey,
+  readSftpSplitRatio,
+  resolveSftpSplit,
+  sftpSplitRatioForLeft,
+  sftpSplitWidthsForLeft,
+  writeSftpSplitRatio
+} from '../workspace/sftpSplit'
 import { t, useLanguage } from '../i18n'
 
 interface SftpPanelProps {
   sessions: SessionRecord[]
   states: Record<string, ConnectionState>
   preferredSessionId: string | null
+  /** Sessions whose only restored pane is still waiting for a manual connect. */
+  pendingOnlySessionIds?: string[]
   menuTarget?: { id: string } | null
   /** Latest terminal cwd reported via OSC 7, keyed by SSH session ID. */
   remoteCwdBySession?: Record<string, string>
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
   onEditorDirtyChange?: (dirty: boolean) => void
+  /** Resolved drawer height in pixels (0 keeps the CSS fallback). */
+  height?: number
 }
 
 interface ContextMenuState {
@@ -119,6 +134,8 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
   const [pathInput, setPathInput] = useState('')
   const [activeDir, setActiveDir] = useState('')
   const [dropActive, setDropActive] = useState(false)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const [scrollbarWidth, setScrollbarWidth] = useState(0)
 
   useEffect(() => {
     if (listing) {
@@ -126,6 +143,22 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
       setActiveDir('')
     }
   }, [listing])
+
+  // Reserve the list scrollbar's width in the header so columns stay aligned
+  // whether or not each pane currently overflows vertically.
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!list) return
+    const measure = (): void => {
+      const next = Math.max(0, list.offsetWidth - list.clientWidth)
+      setScrollbarWidth((prev) => (prev === next ? prev : next))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(list)
+    return () => observer.disconnect()
+  })
 
   const entries = useMemo(() => {
     if (!listing) return []
@@ -182,6 +215,7 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
   return (
     <div
       className={`sftp-pane ${dropActive ? 'is-drop' : ''}`}
+      style={{ '--sftp-scrollbar': `${scrollbarWidth}px` } as React.CSSProperties}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -226,6 +260,7 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
       </div>
       <div
         className="sftp-list"
+        ref={listRef}
         onContextMenu={(e) => {
           e.preventDefault()
           onEntryContextMenu?.(e, null)
@@ -241,6 +276,8 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
           entries.map((entry) => {
             const isSelected = selected.has(entry.path)
             const isDropTarget = activeDir === entry.path && entry.isDirectory
+            const sizeText = entry.isDirectory ? '-' : formatBytes(entry.size)
+            const timeText = formatTime(entry.mtime)
             return (
               <div
                 key={entry.path}
@@ -248,7 +285,8 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
                   isDropTarget ? 'is-drop-target' : ''
                 }`}
                 draggable={!disabled}
-                title={entry.path}
+                title={`${entry.path}\n${t('大小')}: ${sizeText} · ${t('修改时间')}: ${timeText}`}
+                aria-label={`${entry.name}，${t('大小')}: ${sizeText}，${t('修改时间')}: ${timeText}，${entry.path}`}
                 onClick={(e) => {
                   if (e.ctrlKey || e.metaKey) onToggleSelect(entry.path, 'toggle')
                   else if (e.shiftKey) onToggleSelect(entry.path, 'range')
@@ -287,10 +325,8 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
                   <span className="sftp-name-text">{entry.name}</span>
                   {entry.isSymlink && <span className="sftp-tag">LNK</span>}
                 </span>
-                <span className="sftp-col-size mono">
-                  {entry.isDirectory ? '-' : formatBytes(entry.size)}
-                </span>
-                <span className="sftp-col-time mono">{formatTime(entry.mtime)}</span>
+                <span className="sftp-col-size mono">{sizeText}</span>
+                <span className="sftp-col-time mono">{timeText}</span>
               </div>
             )
           })}
@@ -370,11 +406,13 @@ export function SftpPanel({
   sessions,
   states,
   preferredSessionId,
+  pendingOnlySessionIds,
   menuTarget,
   remoteCwdBySession,
   onClose,
   onNotice,
-  onEditorDirtyChange
+  onEditorDirtyChange,
+  height = 0
 }: SftpPanelProps): React.JSX.Element {
   useLanguage()
   const sshSessions = useMemo(() => sessions.filter((s) => s.type === 'ssh'), [sessions])
@@ -406,6 +444,122 @@ export function SftpPanel({
   const [editorPath, setEditorPath] = useState<string | null>(null)
   const lastFollowedCwdRef = useRef<string>('')
 
+  // Local/remote split width preferences are independent from the drawer height.
+  const [splitRatio, setSplitRatio] = useState(() => readSftpSplitRatio())
+  const splitRatioRef = useRef(splitRatio)
+  splitRatioRef.current = splitRatio
+  const [splitDragLeft, setSplitDragLeft] = useState<number | null>(null)
+  const splitDragBaseRef = useRef<number | null>(null)
+  const splitPersistTimer = useRef<number | null>(null)
+  const splitContainerRef = useRef<HTMLDivElement | null>(null)
+  const [splitContainerWidth, setSplitContainerWidth] = useState(0)
+
+  useLayoutEffect(() => {
+    const container = splitContainerRef.current
+    if (!container) return
+    const measure = (width: number): void => {
+      const next = Number.isFinite(width) && width > 0 ? width : 0
+      setSplitContainerWidth((prev) => (Math.abs(prev - next) < 0.5 ? prev : next))
+    }
+    measure(container.getBoundingClientRect().width)
+    if (typeof ResizeObserver === 'undefined') {
+      const handleResize = (): void => measure(container.getBoundingClientRect().width)
+      window.addEventListener('resize', handleResize)
+      return () => window.removeEventListener('resize', handleResize)
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) measure(entry.contentRect.width)
+    })
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [])
+
+  const split = useMemo(() => {
+    const base = resolveSftpSplit(splitContainerWidth, splitRatio)
+    if (splitDragLeft === null) return base
+    return { metrics: base.metrics, ...sftpSplitWidthsForLeft(base.metrics, splitDragLeft) }
+  }, [splitContainerWidth, splitRatio, splitDragLeft])
+  const splitMetricsRef = useRef(split.metrics)
+  splitMetricsRef.current = split.metrics
+  const splitLeftRef = useRef(split.left)
+  splitLeftRef.current = split.left
+
+  const queueSplitRatio = useCallback((ratio: number, immediate: boolean): void => {
+    const next = Number.isFinite(ratio) && ratio > 0 && ratio < 1 ? ratio : SFTP_SPLIT_DEFAULT
+    splitRatioRef.current = next
+    setSplitRatio(next)
+    if (splitPersistTimer.current !== null) {
+      window.clearTimeout(splitPersistTimer.current)
+      splitPersistTimer.current = null
+    }
+    if (immediate) {
+      writeSftpSplitRatio(next)
+    } else {
+      // Keyboard nudges arrive rapidly; coalesce their writes.
+      splitPersistTimer.current = window.setTimeout(() => {
+        splitPersistTimer.current = null
+        writeSftpSplitRatio(splitRatioRef.current)
+      }, 250)
+    }
+  }, [])
+
+  useEffect(
+    () => () => {
+      if (splitPersistTimer.current !== null) {
+        window.clearTimeout(splitPersistTimer.current)
+        splitPersistTimer.current = null
+        writeSftpSplitRatio(splitRatioRef.current)
+      }
+    },
+    []
+  )
+
+  const previewSplitLeft = useCallback((nextLeft: number): void => {
+    if (splitDragBaseRef.current === null) splitDragBaseRef.current = splitLeftRef.current
+    setSplitDragLeft(nextLeft)
+  }, [])
+
+  const commitSplitLeft = useCallback(
+    (nextLeft: number): void => {
+      const dragBase = splitDragBaseRef.current
+      splitDragBaseRef.current = null
+      setSplitDragLeft(null)
+      const baseLeft = dragBase ?? splitLeftRef.current
+      // A plain click (or dragging back to the exact start) must not overwrite the preference.
+      if (baseLeft === nextLeft) return
+      const ratio = sftpSplitRatioForLeft(splitMetricsRef.current, nextLeft)
+      if (ratio === null) return
+      queueSplitRatio(ratio, true)
+    },
+    [queueSplitRatio]
+  )
+
+  const cancelSplitLeft = useCallback((): void => {
+    splitDragBaseRef.current = null
+    setSplitDragLeft(null)
+  }, [])
+
+  const stepSplitLeft = useCallback(
+    (key: 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown'): void => {
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight') return
+      const metrics = splitMetricsRef.current
+      const current = splitLeftRef.current
+      const next = nextSftpSplitLeftForKey(current, key, metrics)
+      if (next === null || next === current) return
+      const ratio = sftpSplitRatioForLeft(metrics, next)
+      if (ratio === null) return
+      queueSplitRatio(ratio, false)
+    },
+    [queueSplitRatio]
+  )
+
+  const resetSplitLeft = useCallback((): void => {
+    splitDragBaseRef.current = null
+    setSplitDragLeft(null)
+    queueSplitRatio(SFTP_SPLIT_DEFAULT, true)
+  }, [queueSplitRatio])
+
   const localAnchorRef = useRef<string | null>(null)
   const remoteAnchorRef = useRef<string | null>(null)
   const completedSeenRef = useRef<Set<string>>(new Set())
@@ -430,6 +584,12 @@ export function SftpPanel({
     }
   }, [])
 
+  const pendingOnlySet = useMemo(
+    () => new Set(pendingOnlySessionIds ?? []),
+    [pendingOnlySessionIds]
+  )
+  const pendingOnlySelected = Boolean(sessionId && pendingOnlySet.has(sessionId))
+
   // A menu request selects once. Subsequent manual choices survive list refreshes and editor close.
   const previousTarget = useRef<typeof menuTarget>(undefined)
   const previousPane = useRef<string | null>(null)
@@ -442,9 +602,20 @@ export function SftpPanel({
     if (next && sshSessions.some((s) => s.id === next)) {
       setSessionId(next)
     } else if (!sshSessions.some((s) => s.id === sessionId)) {
-      setSessionId(preferredSessionId || menuTarget ? '' : sshSessions[0]?.id ?? '')
+      // Reuse an already connected host when possible. While restored panes are
+      // pending, never fall back to an unrelated disconnected host that would
+      // auto-connect; show the pending prompt instead.
+      const connectedHost = sshSessions.find(
+        (s) => states[s.id] === 'connected' && !pendingOnlySet.has(s.id)
+      )
+      const fallback =
+        connectedHost ??
+        (pendingOnlySet.size > 0
+          ? sshSessions.find((s) => pendingOnlySet.has(s.id)) ?? sshSessions[0]
+          : sshSessions[0])
+      setSessionId(preferredSessionId || menuTarget ? '' : fallback?.id ?? '')
     }
-  }, [sshSessions, sessionId, preferredSessionId, menuTarget, editorPath, prompt])
+  }, [sshSessions, sessionId, preferredSessionId, menuTarget, editorPath, prompt, pendingOnlySet, states])
 
   const loadLocal = useCallback(
     async (target?: string) => {
@@ -474,6 +645,12 @@ export function SftpPanel({
         setRemoteError(t('请先选择一个 SSH 会话'))
         return
       }
+      if (pendingOnlySet.has(useSession)) {
+        setRemoteResult(null)
+        setRemoteLoading(false)
+        setRemoteError(t('该窗格待连接，请先点击“连接此窗格”后再浏览远程文件'))
+        return
+      }
       setRemoteLoading(true)
       setRemoteError('')
       const res = await window.remoteApi.sftp.listRemote(useSession, target)
@@ -488,7 +665,7 @@ export function SftpPanel({
       setRemoteSelected(new Set())
       remoteAnchorRef.current = null
     },
-    []
+    [pendingOnlySet]
   )
 
   // Initial load: transfers snapshot, listeners, and local home directory.
@@ -533,7 +710,7 @@ export function SftpPanel({
       offTransfer()
       offConflict()
     }
-  }, [loadLocal, loadRemote])
+  }, [loadLocal, loadRemote, pendingOnlySet])
 
   // Load/refresh remote listing whenever the chosen session changes.
   useEffect(() => {
@@ -546,8 +723,13 @@ export function SftpPanel({
       return
     }
     lastFollowedCwdRef.current = ''
+    if (pendingOnlySet.has(sessionId)) {
+      setRemoteLoading(false)
+      setRemoteError(t('该窗格待连接，请先点击“连接此窗格”后再浏览远程文件'))
+      return
+    }
     void loadRemote(undefined, sessionId)
-  }, [sessionId, loadRemote])
+  }, [sessionId, loadRemote, pendingOnlySet])
 
   // Follow the terminal's current directory reported through OSC 7.
   const followedCwd = sessionId && remoteCwdBySession ? remoteCwdBySession[sessionId] : undefined
@@ -856,7 +1038,10 @@ export function SftpPanel({
   }
 
   return (
-    <section className="sftp-drawer">
+    <section
+      className="sftp-drawer"
+      style={height === undefined ? undefined : { height: `${height}px` }}
+    >
       <div className="drawer-header">
         <div className="drawer-title">
           <strong>{t('文件传输 · SFTP')}</strong>
@@ -916,8 +1101,15 @@ export function SftpPanel({
             ))
           )}
         </select>
-        <span className={`sftp-conn-badge status-${sessionState}`}>
-          {selectedSession ? t(connectionText[sessionState]) : t('未选择会话')}
+        <span
+          className={`sftp-conn-badge status-${pendingOnlySelected ? 'disconnected' : sessionState}`}
+          title={pendingOnlySelected ? t('该窗格待连接，请先点击“连接此窗格”') : undefined}
+        >
+          {selectedSession
+            ? pendingOnlySelected
+              ? t('待连接')
+              : t(connectionText[sessionState])
+            : t('未选择会话')}
         </span>
         <div className="sftp-actions">
           <button
@@ -970,7 +1162,17 @@ export function SftpPanel({
         </div>
       </div>
 
-      <div className="sftp-split">
+      <div
+        className="sftp-split"
+        ref={splitContainerRef}
+        style={
+          split.metrics.measured
+            ? {
+                gridTemplateColumns: `${split.left}px ${SFTP_SPLIT_DIVIDER}px ${split.right}px`
+              }
+            : undefined
+        }
+      >
         <FileBrowser
           side="local"
           listing={localListing}
@@ -991,7 +1193,18 @@ export function SftpPanel({
             if (paths.length > 0 && remoteListing) void upload(paths, remoteListing.path)
           }}
         />
-        <div className="sftp-divider" />
+        <PanelResizer
+          side="sftp-split"
+          value={split.left}
+          min={split.metrics.min}
+          max={split.metrics.max}
+          disabled={!split.metrics.measured || !split.metrics.resizable}
+          onPreview={previewSplitLeft}
+          onCommit={commitSplitLeft}
+          onCancel={cancelSplitLeft}
+          onStep={stepSplitLeft}
+          onReset={resetSplitLeft}
+        />
         <FileBrowser
           side="remote"
           listing={remoteListing}

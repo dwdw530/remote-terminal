@@ -12,6 +12,9 @@ interface TerminalPaneProps {
   isActive: boolean
   isTabVisible: boolean
   searchOpen: boolean
+  /** Restored panes start in a pending state until the user explicitly connects. */
+  pendingConnect?: boolean
+  onConnectPending?: () => void
   onFocus: () => void
   onToggleSearch: (open?: boolean) => void
   onSplit: (direction: SplitDirection) => void
@@ -42,6 +45,75 @@ function formatBytes(bytes: number): string {
   return `${value >= 100 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`
 }
 
+function PendingConnectView({
+  paneId,
+  title,
+  endpoint,
+  isActive,
+  isSyncTarget,
+  onFocus,
+  onConnect,
+  onClose
+}: {
+  paneId: string
+  title: string
+  endpoint: string
+  isActive: boolean
+  isSyncTarget: boolean
+  onFocus: () => void
+  onConnect: () => void
+  onClose: () => void
+}): React.JSX.Element {
+  return (
+    <div
+      className={`term-pane term-pane-pending ${isActive ? 'is-active' : ''} ${isSyncTarget ? 'is-sync-target' : ''}`}
+      data-pane-id={paneId}
+      onMouseDown={onFocus}
+    >
+      <div className="pane-bar">
+        <div className="pane-bar-left">
+          <span className="status-dot status-idle" title={t('待连接')} />
+          {isSyncTarget && (
+            <span className="sync-badge" title={t('同步输入目标')}>
+              SYNC
+            </span>
+          )}
+          <span className="pane-title" title={title}>{title}</span>
+          {endpoint && <span className="pane-endpoint mono" title={endpoint}>{endpoint}</span>}
+          <span className="pane-chip mono">{t('待连接')}</span>
+        </div>
+        <div className="pane-bar-right">
+          <button
+            type="button"
+            className="icon-btn danger"
+            title={t('关闭窗格')}
+            onClick={(e) => {
+              e.stopPropagation()
+              onClose()
+            }}
+          >
+            ×
+          </button>
+        </div>
+      </div>
+      <div className="pane-pending">
+        <div className="pane-pending-glyph" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false">
+            <rect x="2" y="4" width="20" height="16" rx="3" />
+            <path d="m6 9 3 3-3 3m6 0h5" />
+          </svg>
+        </div>
+        <h2>{title}</h2>
+        {endpoint && <div className="pane-pending-endpoint mono">{endpoint}</div>}
+        <div className="pane-pending-state">{t('待连接 · 不会自动建立 SSH 连接')}</div>
+        <button type="button" className="btn-primary" onClick={onConnect}>
+          {t('连接此窗格')}
+        </button>
+      </div>
+    </div>
+  )
+}
+
 export function TerminalPane({
   paneId,
   session,
@@ -50,6 +122,8 @@ export function TerminalPane({
   isActive,
   isTabVisible,
   searchOpen,
+  pendingConnect = false,
+  onConnectPending,
   onFocus,
   onToggleSearch,
   onSplit,
@@ -62,9 +136,24 @@ export function TerminalPane({
   useLanguage()
   const slotRef = useRef<HTMLDivElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const connectingRef = useRef(false)
 
-  const instance = terminalRegistry.getOrCreate(paneId, sessionId)
-  const [snap, setSnap] = useState<PaneSnapshot>(() => instance.getSnapshot())
+  const pending = pendingConnect === true
+  const instance = pending ? null : terminalRegistry.getOrCreate(paneId, sessionId)
+  const [snap, setSnap] = useState<PaneSnapshot>(() =>
+    instance
+      ? instance.getSnapshot()
+      : {
+          status: 'idle',
+          message: '',
+          renderer: 'dom',
+          cols: 80,
+          rows: 24,
+          terminalId: null,
+          searchResultIndex: -1,
+          searchResultCount: 0
+        }
+  )
   const [logState, setLogState] = useState<TerminalLogState | null>(null)
 
   const [query, setQuery] = useState('')
@@ -74,6 +163,7 @@ export function TerminalPane({
 
   // Keep latest callbacks bound for xterm keyboard shortcuts.
   useEffect(() => {
+    if (!instance) return
     instance.setHooks({
       onToggleSearch: () => onToggleSearch(true),
       onSplitHorizontal: () => onSplit('horizontal'),
@@ -85,6 +175,7 @@ export function TerminalPane({
 
   // Subscribe to snapshot updates.
   useEffect(() => {
+    if (!instance) return
     return instance.subscribe((next) => {
       setSnap(next)
       onSnapshot?.(paneId, next)
@@ -93,6 +184,7 @@ export function TerminalPane({
 
   // Mount detached xterm host element and connect once if idle.
   useEffect(() => {
+    if (!instance) return
     const slot = slotRef.current
     if (!slot) return
     instance.mount(slot)
@@ -118,7 +210,7 @@ export function TerminalPane({
 
   // Refit & refocus when tab becomes visible or pane becomes active.
   useEffect(() => {
-    if (!isTabVisible) return
+    if (!instance || !isTabVisible) return
     const id = requestAnimationFrame(() => {
       instance.fit()
       if (isActive && !searchOpen) instance.focus()
@@ -128,6 +220,7 @@ export function TerminalPane({
 
   // Auto-focus search input when search bar opens.
   useEffect(() => {
+    if (!instance) return
     if (searchOpen) {
       requestAnimationFrame(() => {
         searchInputRef.current?.focus()
@@ -140,7 +233,7 @@ export function TerminalPane({
 
   // Incremental search on query / option change.
   useEffect(() => {
-    if (!searchOpen) return
+    if (!instance || !searchOpen) return
     if (!query) {
       instance.clearSearch()
       return
@@ -149,19 +242,20 @@ export function TerminalPane({
   }, [searchOpen, query, caseSensitive, wholeWord, regex, instance])
 
   function runFind(direction: 'next' | 'prev'): void {
-    if (!query) return
+    if (!query || !instance) return
     instance.find(query, direction, { caseSensitive, wholeWord, regex })
   }
 
   function closeSearch(): void {
     onToggleSearch(false)
-    instance.clearSearch()
-    instance.focus()
+    instance?.clearSearch()
+    instance?.focus()
   }
 
   function handleContextMenu(e: React.MouseEvent): void {
     e.preventDefault()
     onFocus()
+    if (!instance) return
     if (instance.copySelection()) {
       instance.term.clearSelection()
       onNotice?.(t('已复制选中内容'))
@@ -237,6 +331,32 @@ export function TerminalPane({
 
   const title = session ? session.name : fallbackTitle
   const endpoint = session ? `${session.username || '-'}@${session.host}:${session.port}` : ''
+
+  function connectPendingPane(): void {
+    if (connectingRef.current) return
+    connectingRef.current = true
+    // Clear pending first; the next render mounts a single TerminalInstance and
+    // its mount effect opens exactly one connection. Repeated clicks are ignored.
+    onConnectPending?.()
+  }
+
+  if (pending) {
+    return (
+      <PendingConnectView
+        paneId={paneId}
+        title={title}
+        endpoint={endpoint}
+        isActive={isActive}
+        isSyncTarget={isSyncTarget}
+        onFocus={onFocus}
+        onConnect={() => connectPendingPane()}
+        onClose={onClose}
+      />
+    )
+  }
+  if (!instance) {
+    return <div className="term-pane" data-pane-id={paneId} />
+  }
 
   return (
     <div

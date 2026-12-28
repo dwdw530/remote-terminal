@@ -26,6 +26,9 @@ const EN: Record<string, string> = {
   '该会话的 MCP 授权已过期，请重新授权': 'The MCP grant for this session has expired; grant it again',
   '该会话未获得 MCP 访问授权': 'This session is not granted MCP access',
   '会话当前未连接，MCP 不会自动发起 SSH 连接': 'Session is not connected; MCP will not initiate an SSH connection automatically',
+  '已关闭对话历史保存，无法继续该历史对话': 'History saving is off; cannot continue this historical conversation',
+  '目标对话不存在或不属于当前主机，请重新选择': 'The target conversation does not exist or does not belong to the current host; select again',
+  '无效的工作区恢复设置': 'Invalid workspace restore setting',
   // AI provider / llm
   '请求已取消': 'Request cancelled',
   '连接成功，模型已响应': 'Connected: model responded',

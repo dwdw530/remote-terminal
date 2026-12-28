@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>恢复上次工作区 · Remote Terminal 交互原型</title>
+<style>
+  :root { color-scheme:light; --ink:#192c42; --muted:#51667e; --edge:#d2deeb; --blue:#006ba6; --pale:#eaf4fc; --good:#117451; --mono:Consolas,monospace; }
+  * { box-sizing:border-box }
+  body { margin:0; color:var(--ink); background:#f2f6fb; font:14px/1.55 'Segoe UI','Microsoft YaHei UI',sans-serif }
+  button,select,input { font:inherit; color:inherit; accent-color:var(--blue); cursor:pointer }
+  button,select { min-height:36px; padding:6px 14px; background:white; border:1px solid #bbcde0; border-radius:6px }
+  select { max-width:100%; padding-right:8px }
+  button:hover,select:hover { background:#eef6ff; border-color:var(--blue) }
+  button:focus-visible,select:focus-visible,input:focus-visible { outline:3px solid #47a8e8; outline-offset:2px }
+  .primary { background:var(--blue); border-color:var(--blue); color:white; font-weight:600 }
+  .primary:hover { background:#005587 }
+  h1,h2,h3,p { margin:0 }
+  .page { width:min(1380px,94%); margin:clamp(20px,5vh,64px) auto 28px }
+  .row { display:flex; align-items:center; flex-wrap:wrap; gap:12px }
+  .push { margin-left:auto }
+  .logo,.glyph { display:grid; place-items:center; flex:none; border-radius:10px; background:var(--pale); color:var(--blue) }
+  .logo { width:42px; height:42px; background:var(--blue); color:white }
+  svg { width:26px; height:26px; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round }
+  h1 { font-size:clamp(22px,2.2vw,30px); letter-spacing:.02em }
+  .badge { color:#365675; background:#e1eaf4; padding:3px 9px; border-radius:5px; font-weight:600; font-size:12px }
+  .hint { color:var(--muted); margin:14px 0 20px; font-size:15px }
+  .controls { gap:10px; margin-bottom:14px }
+  .controls label { color:var(--muted) }
+  .plain { padding:6px 10px; border-color:transparent; color:var(--blue); background:transparent }
+  .frame { background:#fff; border:1px solid #c9d8e7; border-radius:12px; box-shadow:0 12px 35px #253f5c0c; overflow:hidden }
+  .toolbar { gap:12px; min-height:54px; padding:9px 14px; border-bottom:1px solid var(--edge) }
+  #tabs { gap:7px; max-width:100% }
+  .tab { min-height:34px; display:flex; align-items:center; gap:8px; border-color:transparent; padding:6px 10px; font-size:14px }
+  .tab[aria-pressed="true"] { color:#005b91; background:var(--pale); border-color:#b4d7ef; font-weight:600 }
+  .tab small { border-radius:4px; background:#dae7f3; min-width:20px; color:#31516e; font:13px/20px var(--mono) }
+  .sync,.foot { font-size:13px; color:var(--muted) }
+  #prefs { min-height:32px; padding:4px 10px; font-size:13px }
+  .dot { display:inline-block; width:8px; height:8px; border:1.5px solid #6b8099; border-radius:50%; flex:none }
+  .dot.live { background:#10815a; border-color:#10815a }
+  #stage { display:flex; padding:6px; gap:6px; background:#e8eff6; min-height:clamp(364px,49vh,625px) }
+  .pane { flex:1 1 0; min-width:0; border:1px solid #c8d7e6; border-radius:7px; background:#fbfdff; overflow:hidden; display:flex; flex-direction:column; container-type:inline-size }
+  .pane:first-child:nth-last-child(2) { flex-grow:1.38 }
+  .pane.focus { border-color:#117ab9; box-shadow:0 0 0 1px #117ab9 }
+  .pane-title { padding:6px 10px 6px 14px; font-size:13px; background:white; border-bottom:1px solid var(--edge); gap:9px }
+  .pane-title .state { color:var(--muted) }
+  .online .state { color:var(--good) }
+  .close { font-size:20px; line-height:24px; padding:0; width:28px; min-height:28px; color:#4b6078; border:1px solid transparent }
+  .idle { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:30px 18px; overflow-wrap:anywhere }
+  .glyph { width:54px; height:54px; border:1px solid #cee5f6; margin-bottom:17px }
+  .idle h2 { font-size:21px; line-height:1.4 }
+  .endpoint { font:15px/1.5 var(--mono); color:var(--muted); margin-top:9px; max-width:100% }
+  .idle button { margin-top:24px; padding:9px 22px }
+  .terminal { flex:1; background:#101e2c; color:#c9d9e8; padding:20px; font:15px/1.8 var(--mono); overflow-wrap:anywhere }
+  .terminal b { color:#68e0b9; font-weight:normal }
+  .terminal i { display:inline-block; width:2px; height:1.1em; margin-left:7px; background:white; vertical-align:text-bottom }
+  .terminal p { color:#93abc1; font:14px/1.7 'Microsoft YaHei UI',sans-serif; margin:0 0 8px }
+  .foot { padding:11px 16px; min-height:46px }
+  #notice { flex:1 1 260px }
+  #counts { color:#275171; font-weight:600 }
+  .outside { color:var(--muted); margin-top:18px; font-size:13px }
+  .home { align-self:center; background:white; width:min(520px,94%); text-align:center; margin:auto; padding:32px 14px; border:1px solid var(--edge); border-radius:10px }
+  .home p { color:var(--muted); margin:8px 0 18px }
+  dialog { padding:0; color:var(--ink); width:min(480px,92%); border:1px solid var(--edge); border-radius:12px; box-shadow:0 20px 70px #1a2a4338 }
+  dialog::backdrop { background:#14243d55 }
+  dialog header,dialog footer { padding:16px 22px }
+  dialog header { font-size:16px; border-bottom:1px solid var(--edge) }
+  dialog footer { border-top:1px solid var(--edge); justify-content:flex-end }
+  .settings { padding:22px }
+  .settings label { display:flex; gap:9px; align-items:flex-start; cursor:pointer; font-size:15px; font-weight:600 }
+  .settings input { width:17px; height:17px; margin:3px 0 0; flex:none }
+  .settings p { color:var(--muted); margin:8px 0 0 26px; line-height:1.65 }
+  @container (max-width:340px) { .pane-title { gap:6px; padding-inline:8px } .endpoint { font-size:13px } .idle h2 { font-size:18px } .idle { padding-inline:9px } }
+  @media (max-width:670px) { .page { width:94% } #stage { flex-direction:column } .pane { flex:auto } .idle { padding-block:24px } .glyph { display:none } .idle button { margin-top:14px } .terminal { min-height:154px } .hint { font-size:14px } .controls { gap:7px } .controls label { flex-basis:100% } .controls button { padding-inline:10px } .toolbar { padding-inline:9px } }
+</style>
+</head>
+<body>
+<svg aria-hidden="true" style="display:none"><symbol id="term" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol></svg>
+<main class="page">
+  <header class="row"><span class="logo"><svg aria-hidden="true"><use href="#term"/></svg></span><h1>恢复上次工作区</h1><span class="badge">交互原型</span></header>
+  <p class="hint">试着只连接一个窗格，再模拟重启。标签和分屏会保留，每条连接都要由你重新打开。</p>
+  <div class="row controls">
+    <label for="case">下次启动</label>
+    <select id="case"><option value="normal">所有会话可用</option><option value="missing">缓存节点已删除</option><option value="invalid">所有会话已失效</option></select>
+    <button id="restart" class="primary">模拟重启</button><button class="plain push" id="reset">重置示例</button>
+  </div>
+  <section class="frame" aria-label="工作区预览">
+    <div class="row toolbar"><nav class="row" id="tabs" aria-label="终端标签"></nav><span class="sync push">同步输入已关闭</span><button id="prefs">启动设置</button></div>
+    <div id="stage"></div>
+    <footer class="row foot"><span role="status" id="notice"></span><span id="counts"></span></footer>
+  </section>
+  <p class="outside">仅模拟中央工作区，示例预先开启了布局恢复。正式方案默认关闭。所有数据只在此页内存中使用，操作不会连接服务器。</p>
+</main>
+<dialog id="dialog" aria-labelledby="prefTitle">
+  <header class="row"><strong id="prefTitle">设置 · 常规</strong><button id="dismiss" class="close push" aria-label="关闭设置">×</button></header>
+  <div class="settings">
+    <label><input id="enable" type="checkbox">启动时恢复上次的 SSH 标签与分屏</label>
+    <p>只记住本机布局。重新打开后，点击各窗格的「连接此窗格」才会连接。</p>
+    <p>关闭后清除已保存的布局，当前窗口和连接保持不变。</p>
+  </div>
+  <footer class="row"><button class="primary" id="done">完成</button></footer>
+</dialog>
+<script>
+  'use strict'
+  const byId = id => document.getElementById(id)
+  const hosts = {
+    app: ['应用节点', 'ops@app.example:22'],
+    cache: ['缓存节点', 'ops@cache.example:22'],
+    log: ['日志节点', 'ops@logs.example:22']
+  }
+  const dot = live => '<span class="dot' + (live ? ' live' : '') + '" aria-hidden="true"></span>'
+  let tabs, current, live, enabled
+  function reset() {
+    tabs = [{ ids:['app','cache'], focus:'app' }, { ids:['log'], focus:'log' }]
+    current = 0
+    enabled = true
+    live = new Set()
+    byId('case').value = 'normal'
+    render('已恢复 2 个标签、3 个窗格。请选择要连接的窗格。')
+  }
+  function summary(message) {
+    byId('notice').textContent = message
+    byId('counts').textContent = tabs.length ? '已连接 ' + live.size + ' / ' + tabs.flatMap(t => t.ids).length + ' 个窗格' : '无活动窗格'
+  }
+  function select(id) {
+    const tab = tabs[current]
+    tab.focus = id
+    document.querySelectorAll('.pane').forEach(el => el.classList.toggle('focus', el.dataset.id === id))
+    const btn = byId('tabs').children[current]
+    btn.querySelector('.name').textContent = hosts[id][0]
+    btn.querySelector('.dot').classList.toggle('live', live.has(id))
+  }
+  function closePane(id) {
+    const tab = tabs[current]
+    live.delete(id)
+    tab.ids = tab.ids.filter(item => item !== id)
+    if (!tab.ids.length) {
+      tabs.splice(current,1)
+      current = Math.max(0, Math.min(current, tabs.length - 1))
+    } else if (tab.focus === id) tab.focus = tab.ids[0]
+    render(tabs.length ? '已关闭该窗格。' : '最后一个窗格已关闭，重启将打开工作台。')
+    byId('tabs').children[current]?.focus()
+  }
+  function restart() {
+    const scenario = byId('case').value
+    const oldTab = tabs[current]
+    const count = tabs.flatMap(t => t.ids).length
+    live.clear()
+    if (!enabled) tabs = []
+    for (const tab of tabs) {
+      tab.ids = tab.ids.filter(id => scenario !== 'invalid' && !(scenario === 'missing' && id === 'cache'))
+      if (!tab.ids.includes(tab.focus)) tab.focus = tab.ids[0]
+    }
+    tabs = tabs.filter(t => t.ids.length)
+    current = Math.max(0, tabs.indexOf(oldTab))
+    const now = tabs.flatMap(t => t.ids).length
+    const missing = count - now
+    const restored = now ? '已恢复 ' + tabs.length + ' 个标签、' + now + ' 个窗格。' : '已返回会话工作台。'
+    render(enabled ? restored + (missing ? '已跳过 ' + missing + ' 个失效窗格。' : '') : '布局恢复已关闭，启动时打开会话工作台。')
+  }
+  function render(message) {
+    const strip = byId('tabs')
+    const stage = byId('stage')
+    strip.replaceChildren()
+    stage.replaceChildren()
+    tabs.forEach((tab,index) => {
+      const button = document.createElement('button')
+      button.className = 'tab'
+      button.setAttribute('aria-pressed', String(index === current))
+      button.innerHTML = dot(live.has(tab.focus)) + '<span class="name">' + hosts[tab.focus][0] + '</span>' + (tab.ids.length > 1 ? '<small>2</small>' : '')
+      button.onclick = () => {
+        current = index
+        render('切换标签不会发起连接。')
+        strip.children[index].focus()
+      }
+      strip.append(button)
+    })
+    if (!tabs.length) {
+      stage.innerHTML = '<div class="home"><h2>会话工作台</h2><p>没有可恢复的窗格。</p><button id="sample">重新载入示例布局</button></div>'
+      byId('sample').onclick = reset
+    }
+    for (const id of tabs[current]?.ids || []) {
+      const [name,address] = hosts[id]
+      const online = live.has(id)
+      const pane = document.createElement('section')
+      pane.className = 'pane' + (tabs[current].focus === id ? ' focus' : '') + (online ? ' online' : '')
+      pane.dataset.id = id
+      pane.setAttribute('aria-label',name)
+      pane.innerHTML = '<header class="row pane-title">' + dot(online) + '<b>' + name + '</b><span class="state">' + (online ? '已连接' : '待连接') + '</span><button class="close push" aria-label="关闭' + name + '窗格">×</button></header>'
+      pane.querySelector('.close').onclick = () => closePane(id)
+      pane.onpointerdown = event => { if (!event.target.closest('.close')) select(id) }
+      if (online) {
+        const terminal = document.createElement('div')
+        terminal.className = 'terminal'
+        terminal.tabIndex = 0
+        terminal.innerHTML = '<p>模拟终端 · ' + name + '</p><b>' + address.split(':')[0] + '</b> ~ $<i></i>'
+        pane.append(terminal)
+      } else {
+        const idle = document.createElement('div')
+        idle.className = 'idle'
+        idle.innerHTML = '<div class="glyph"><svg aria-hidden="true"><use href="#term"/></svg></div><h2>' + name + '</h2><div class="endpoint">' + address + '</div><button class="primary connect" aria-label="连接此窗格，' + name + '">连接此窗格</button>'
+        idle.querySelector('button').onclick = () => {
+          select(id)
+          live.add(id)
+          render('已模拟连接「' + name + '」。其他窗格保持原状。')
+          stage.querySelector('.focus .terminal').focus()
+        }
+        pane.append(idle)
+      }
+      stage.append(pane)
+    }
+    summary(message)
+  }
+  byId('reset').onclick = reset
+  byId('restart').onclick = restart
+  byId('prefs').onclick = () => {
+    byId('enable').checked = enabled
+    byId('dialog').showModal()
+  }
+  byId('enable').onchange = e => {
+    enabled = e.target.checked
+    summary(enabled ? '已开启。下次启动会恢复当前布局。' : '已关闭。当前连接不受影响，下次启动将打开工作台。')
+  }
+  byId('dismiss').onclick = byId('done').onclick = () => byId('dialog').close()
+  reset()
+</script>
+</body>
+</html>

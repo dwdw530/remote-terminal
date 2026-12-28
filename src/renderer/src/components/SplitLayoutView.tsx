@@ -5,12 +5,14 @@ import { t, useLanguage } from '../i18n'
 interface SplitLayoutViewProps {
   node: LayoutNode
   onResizeSplit: (splitId: string, ratio: number) => void
+  onResizeSplitEnd?: () => void
   renderLeaf: (paneId: string) => React.ReactNode
 }
 
 export function SplitLayoutView({
   node,
   onResizeSplit,
+  onResizeSplitEnd,
   renderLeaf
 }: SplitLayoutViewProps): React.JSX.Element {
   useLanguage()
@@ -41,6 +43,7 @@ export function SplitLayoutView({
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       document.body.classList.remove('is-resizing')
+      onResizeSplitEnd?.()
     }
 
     document.body.classList.add('is-resizing')
@@ -60,6 +63,7 @@ export function SplitLayoutView({
         <SplitLayoutView
           node={node.first}
           onResizeSplit={onResizeSplit}
+          onResizeSplitEnd={onResizeSplitEnd}
           renderLeaf={renderLeaf}
         />
       </div>
@@ -72,6 +76,7 @@ export function SplitLayoutView({
         <SplitLayoutView
           node={node.second}
           onResizeSplit={onResizeSplit}
+          onResizeSplitEnd={onResizeSplitEnd}
           renderLeaf={renderLeaf}
         />
       </div>
