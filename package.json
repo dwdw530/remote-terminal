@@ -1,6 +1,6 @@
 {
   "name": "remote-terminal",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A Windows remote operations desktop client: SSH terminal, SFTP, monitoring and RDP launcher",
   "main": "./out/main/index.js",
   "author": "Remote Terminal",
@@ -18,8 +18,9 @@
     "test:mcp": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/mcp/index.test.mjs",
     "test:m5": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/m5/index.test.mjs",
     "test:appearance": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/shared/appearance.test.mjs src/main/appearance.test.mjs",
+    "test:terminal": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/renderer/src/terminal/fontWheel.test.mjs src/renderer/src/terminal/fontSizeCoordinator.test.mjs",
     "test:panels": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/renderer/src/workspace/panelWidths.test.mjs src/renderer/src/workspace/sftpHeight.test.mjs src/renderer/src/workspace/sftpSplit.test.mjs src/renderer/src/workspace/workspaceRestore.test.mjs",
-    "test": "npm run test:appearance && npm run test:panels && npm run test:updater && npm run test:monitor && npm run test:ai && npm run test:efficiency && npm run test:network && npm run test:mcp && npm run test:m5",
+    "test": "npm run test:appearance && npm run test:terminal && npm run test:panels && npm run test:updater && npm run test:monitor && npm run test:ai && npm run test:efficiency && npm run test:network && npm run test:mcp && npm run test:m5",
     "pack": "npm run build && electron-builder --win --dir",
     "dist": "npm run build && electron-builder --win",
     "test:ai": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/main/ai/index.test.mjs src/main/ai/history.test.mjs",

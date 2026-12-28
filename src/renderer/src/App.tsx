@@ -23,6 +23,13 @@ import {
   groupPathNames
 } from '@shared/sessionOrg'
 import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance'
+import { TerminalFontSizeCoordinator } from './terminal/fontSizeCoordinator'
+import {
+  TERMINAL_FONT_WHEEL_MAX,
+  TERMINAL_FONT_WHEEL_MIN,
+  terminalFontSizeFromUnits,
+  terminalFontUnits
+} from './terminal/fontWheel'
 import { terminalRegistry, type PaneSnapshot } from './terminal/registry'
 import {
   acceptAppearanceSnapshot,
@@ -343,6 +350,37 @@ export default function App(): React.JSX.Element {
     }, 5000)
   }, [])
 
+  const fontSyncRef = useRef<TerminalFontSizeCoordinator | null>(null)
+  const writeTerminalFontSize = useCallback(
+    async (units: number): Promise<{ ok: true } | { ok: false; error: string }> => {
+      const res = await window.remoteApi.settings.set({
+        terminalFontSize: terminalFontSizeFromUnits(units)
+      })
+      if (!res.ok) return { ok: false, error: res.error }
+      setSettings(res.data)
+      setLanguage(res.data.language)
+      return { ok: true }
+    },
+    []
+  )
+  useEffect(() => {
+    const sync = new TerminalFontSizeCoordinator({
+      initialUnits: terminalFontUnits(getAppearanceSnapshot().preferences.terminalFontSize),
+      minUnits: terminalFontUnits(TERMINAL_FONT_WHEEL_MIN),
+      maxUnits: terminalFontUnits(TERMINAL_FONT_WHEEL_MAX),
+      write: writeTerminalFontSize,
+      onError: (error) => showNotice(error, 'error')
+    })
+    fontSyncRef.current = sync
+    return () => {
+      if (fontSyncRef.current === sync) fontSyncRef.current = null
+      sync.dispose()
+    }
+  }, [showNotice, writeTerminalFontSize])
+  const handleTerminalFontWheel = useCallback((steps: number) => {
+    fontSyncRef.current?.adjustSteps(steps)
+  }, [])
+
   const refreshSessions = useCallback(async () => {
     const seq = ++sessionLoadSeqRef.current
     const res = await window.remoteApi.session.list()
@@ -395,6 +433,9 @@ export default function App(): React.JSX.Element {
       if (!acceptAppearanceSnapshot(snapshot)) return
       applyAppearanceToDocument(snapshot)
       setAppearance(getAppearanceSnapshot())
+      fontSyncRef.current?.syncConfirmed(
+        terminalFontUnits(snapshot.preferences.terminalFontSize)
+      )
     }
     // Subscribe before reading so a change between the two cannot be missed;
     // stale responses are dropped by revision inside acceptAppearanceSnapshot.
@@ -1642,7 +1683,21 @@ export default function App(): React.JSX.Element {
     async (
       patch: Partial<AppSettings>
     ): Promise<{ ok: true } | { ok: false; error: string }> => {
-      const res = await window.remoteApi.settings.set(patch)
+      const { terminalFontSize, ...rest } = patch
+      let target: Partial<AppSettings> = patch
+      if (terminalFontSize !== undefined) {
+        const sync = fontSyncRef.current
+        const fontResult = sync
+          ? await sync.setExplicitUnits(terminalFontUnits(terminalFontSize))
+          : await writeTerminalFontSize(terminalFontUnits(terminalFontSize))
+        if (!fontResult.ok) {
+          if (!sync) showNotice(fontResult.error, 'error')
+          return fontResult
+        }
+        if (Object.keys(rest).length === 0) return { ok: true }
+        target = rest
+      }
+      const res = await window.remoteApi.settings.set(target)
       if (!res.ok) {
         showNotice(res.error, 'error')
         return { ok: false, error: res.error }
@@ -1651,7 +1706,7 @@ export default function App(): React.JSX.Element {
       setLanguage(res.data.language)
       return { ok: true }
     },
-    [showNotice]
+    [showNotice, writeTerminalFontSize]
   )
 
   const handlePickLogDir = useCallback(async () => {
@@ -2355,6 +2410,7 @@ export default function App(): React.JSX.Element {
                           onSnapshot={handlePaneSnapshot}
                           onNotice={(text) => showNotice(text, 'info')}
                           onAiDiagnose={(selected) => handleAiDiagnose(meta.sessionId, selected)}
+                          onAdjustTerminalFontSize={handleTerminalFontWheel}
                           isSyncTarget={syncTargets.includes(paneId)}
                         />
                       )

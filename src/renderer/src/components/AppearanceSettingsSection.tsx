@@ -171,6 +171,7 @@ export function AppearanceSettingsSection({
             {t('终端字号')}
             <select
               id="appearance-terminal-font-size"
+              aria-describedby="appearance-terminal-font-size-hint"
               value={settings.terminalFontSize}
               onChange={(e) => void save({ terminalFontSize: Number(e.target.value) })}
             >
@@ -190,6 +191,9 @@ export function AppearanceSettingsSection({
             </select>
           </label>
         </div>
+        <p id="appearance-terminal-font-size-hint" className="appearance-hint">
+          {t('终端内按 Ctrl＋滚轮调整，所有终端同步。')}
+        </p>
       </fieldset>
       <div
         className="appearance-preview"

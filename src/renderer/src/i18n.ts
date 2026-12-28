@@ -212,6 +212,8 @@ const EN: Record<string, string> = {
     'Adjusts the sidebar, toolbar, dialogs and status bar without changing terminal text size.',
   '使用本机已安装的字体；未安装时回退到可用的等宽字体。':
     'Uses locally installed fonts; unavailable fonts fall back to an available monospace font.',
+  '终端内按 Ctrl＋滚轮调整，所有终端同步。':
+    'Press Ctrl+wheel inside the terminal to adjust the font size; all terminals stay in sync.',
   '恢复外观默认值': 'Reset appearance to defaults',
   '仅重置外观，不影响会话和其他设置。':
     'Only resets appearance; sessions and other settings are unchanged.',

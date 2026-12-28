@@ -22,6 +22,7 @@ interface TerminalPaneProps {
   onSnapshot?: (paneId: string, snap: PaneSnapshot) => void
   onNotice?: (text: string) => void
   onAiDiagnose?: (selectedText: string | null) => void
+  onAdjustTerminalFontSize?: (steps: number) => void
   isSyncTarget?: boolean
 }
 
@@ -131,6 +132,7 @@ export function TerminalPane({
   onSnapshot,
   onNotice,
   onAiDiagnose,
+  onAdjustTerminalFontSize,
   isSyncTarget = false
 }: TerminalPaneProps): React.JSX.Element {
   useLanguage()
@@ -168,10 +170,11 @@ export function TerminalPane({
       onToggleSearch: () => onToggleSearch(true),
       onSplitHorizontal: () => onSplit('horizontal'),
       onSplitVertical: () => onSplit('vertical'),
-      onAiDiagnose: () => onAiDiagnose?.(instance.term.getSelection() || null)
+      onAiDiagnose: () => onAiDiagnose?.(instance.term.getSelection() || null),
+      onAdjustTerminalFontSize: (steps) => onAdjustTerminalFontSize?.(steps)
     })
     return () => instance.setHooks(null)
-  }, [instance, onToggleSearch, onSplit, onAiDiagnose])
+  }, [instance, onToggleSearch, onSplit, onAiDiagnose, onAdjustTerminalFontSize])
 
   // Subscribe to snapshot updates.
   useEffect(() => {

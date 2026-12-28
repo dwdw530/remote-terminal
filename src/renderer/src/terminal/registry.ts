@@ -12,6 +12,7 @@ import type {
 } from '@shared/types'
 import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance'
 import { searchDecorationsFor, TERMINAL_FONT_STACKS, terminalThemeFor } from './theme'
+import { TerminalWheelAccumulator } from './fontWheel'
 import { t } from '../i18n'
 
 export type PaneConnectionStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
@@ -34,6 +35,8 @@ export interface ShortcutHooks {
   onSplitHorizontal: () => void
   onSplitVertical: () => void
   onAiDiagnose: () => void
+  /** Ctrl+wheel over this terminal: positive zooms in, negative zooms out. */
+  onAdjustTerminalFontSize?: (steps: number) => void
 }
 
 interface EarlyQueue {
@@ -59,6 +62,36 @@ export class TerminalInstance {
   private webglAddon: WebglAddon | null = null
   private opened = false
   private disposed = false
+  private readonly wheelAccumulator = new TerminalWheelAccumulator()
+  private readonly onWindowKeyUp = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Control' || ev.code === 'ControlLeft' || ev.code === 'ControlRight') {
+      this.wheelAccumulator.reset()
+    }
+  }
+  private readonly onWindowBlur = (): void => {
+    this.wheelAccumulator.reset()
+  }
+  /**
+   * xterm 6.0's scrollable element consumes wheel events in the bubble phase
+   * (and stops propagation) once scrollback exists, so listen in the capture
+   * phase on the host before the terminal's own wheel handling.
+   */
+  private readonly onHostWheel = (ev: WheelEvent): void => {
+    if (this.disposed) return
+    const result = this.wheelAccumulator.feed(ev)
+    if (result.handled) {
+      // Consume the gesture so Chrome never zooms the page and xterm neither
+      // scrolls nor encodes a remote mouse wheel report.
+      ev.preventDefault()
+      ev.stopPropagation()
+      if (result.steps !== 0) this.hooks?.onAdjustTerminalFontSize?.(result.steps)
+      return
+    }
+    // Other Ctrl combinations (Shift/Alt/Meta, horizontal or zero delta) do
+    // not change font size, but must not trigger Chrome page zoom either.
+    // Leaving propagation intact still lets xterm handle the event normally.
+    if (ev.ctrlKey) ev.preventDefault()
+  }
 
   private terminalId: string | null = null
   private lastSentCols = 0
@@ -135,6 +168,13 @@ export class TerminalInstance {
     })
 
     this.term.attachCustomKeyEventHandler((ev) => {
+      if (
+        ev.type === 'keyup' &&
+        (ev.key === 'Control' || ev.code === 'ControlLeft' || ev.code === 'ControlRight')
+      ) {
+        this.wheelAccumulator.reset()
+        return true
+      }
       if (ev.type !== 'keydown') return true
       const mod = ev.ctrlKey && !ev.altKey && !ev.metaKey
 
@@ -183,6 +223,10 @@ export class TerminalInstance {
 
       return true
     })
+
+    this.hostEl.addEventListener('wheel', this.onHostWheel, { capture: true, passive: false })
+    window.addEventListener('keyup', this.onWindowKeyUp, true)
+    window.addEventListener('blur', this.onWindowBlur)
   }
 
   getSnapshot(): PaneSnapshot {
@@ -445,6 +489,10 @@ export class TerminalInstance {
   destroy(): void {
     if (this.disposed) return
     this.disposed = true
+    this.wheelAccumulator.reset()
+    this.hostEl.removeEventListener('wheel', this.onHostWheel, { capture: true })
+    window.removeEventListener('keyup', this.onWindowKeyUp, true)
+    window.removeEventListener('blur', this.onWindowBlur)
     if (this.flushTimer !== null) {
       window.clearTimeout(this.flushTimer)
       this.flushTimer = null

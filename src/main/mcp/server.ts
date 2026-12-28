@@ -59,7 +59,7 @@ export class McpHttpServer extends EventEmitter {
     super()
     this.token = options.token ?? ''
     this.executor = options.executor
-    this.serverInfo = options.serverInfo ?? { name: 'remote-terminal', version: '0.3.0' }
+    this.serverInfo = options.serverInfo ?? { name: 'remote-terminal', version: '0.4.0' }
     this.port = 0
   }
 
