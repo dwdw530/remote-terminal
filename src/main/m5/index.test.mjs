@@ -226,7 +226,7 @@ test('v5 旧库升级到 v6：保留身份/顺序/跳板/密文/转发/对话/�
 
     migrateDatabase(db)
     const version = db.prepare('SELECT version FROM schema_version').get().version
-    assert.equal(version, 6)
+    assert.equal(version, 8)
     const rows = db
       .prepare('SELECT id, jump_session_id, sort_order, rdp_options_json, group_id FROM sessions ORDER BY rowid')
       .all()
@@ -269,7 +269,7 @@ test('v5 旧库升级到 v6：保留身份/顺序/跳板/密文/转发/对话/�
 
     // Reopening does not migrate again or duplicate data.
     migrateDatabase(db)
-    assert.equal(db.prepare('SELECT version FROM schema_version').get().version, 6)
+    assert.equal(db.prepare('SELECT version FROM schema_version').get().version, 8)
     assert.equal(db.prepare('SELECT COUNT(*) AS c FROM sessions').get().c, 3)
   } finally {
     resetStores()
@@ -299,12 +299,12 @@ test('v6 迁移中途失败整体回滚并保留 v5 版本号；空库可从零�
   try {
     fresh.exec('PRAGMA foreign_keys = ON;')
     migrateDatabase(fresh)
-    assert.equal(fresh.prepare('SELECT version FROM schema_version').get().version, 6)
+    assert.equal(fresh.prepare('SELECT version FROM schema_version').get().version, 8)
     assert.ok(
       fresh.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_groups'").get()
     )
     migrateDatabase(fresh)
-    assert.equal(fresh.prepare('SELECT version FROM schema_version').get().version, 6)
+    assert.equal(fresh.prepare('SELECT version FROM schema_version').get().version, 8)
   } finally {
     fresh.close()
   }

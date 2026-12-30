@@ -1,33 +1,98 @@
 import { EventEmitter } from 'events'
-import type { SFTPWrapper } from 'ssh2'
-import { sshPool } from '../ssh/pool'
+import type { Client, SFTPWrapper } from 'ssh2'
+import type { SftpListing } from '@shared/types'
+import { sshPool, type SshPool } from '../ssh/pool.ts'
 
-/**
- * Shares one SFTP channel per SSH session, keeping a matching reference on the
- * shared ssh2 connection until the channel closes or the session drops.
- */
+/** Shares a cached SFTP channel, but holds SSH only while an operation is using it. */
 export class SftpConnectionManager extends EventEmitter {
   private channels = new Map<string, Promise<SFTPWrapper>>()
-  private releases = new WeakMap<SFTPWrapper, () => void>()
   private active = new Set<SFTPWrapper>()
+  private readonly browsed = new WeakMap<Client, Set<string>>()
+  private readonly pool: SshPool
 
-  constructor() {
+  constructor(pool: SshPool = sshPool) {
     super()
-    sshPool.on('state', (sessionId: string, state: string) => {
-      if (state === 'disconnected') this.handleDisconnected(sessionId)
+    this.pool = pool
+    pool.on('state', (sessionId: string, state: string) => {
+      if (state === 'disconnected') this.closeSession(sessionId)
     })
   }
 
-  async getChannel(sessionId: string): Promise<SFTPWrapper> {
-    const existing = this.channels.get(sessionId)
-    if (existing) {
-      try {
-        return await existing
-      } catch {
-        this.channels.delete(sessionId)
-      }
+  async withChannel<T>(
+    sessionId: string,
+    operation: (sftp: SFTPWrapper) => Promise<T>
+  ): Promise<T> {
+    const client = await this.pool.acquire(sessionId)
+    const connectionId = this.pool.connectionId(sessionId)
+    try {
+      return await operation(await this.getChannel(sessionId, client))
+    } finally {
+      // An old operation must not release a reference on a reconnected session.
+      if (this.pool.connectionId(sessionId) === connectionId) this.pool.release(sessionId)
     }
-    const promise = this.openChannel(sessionId)
+  }
+
+  /**
+   * Runs a read-only operation on an already-connected session without ever
+   * opening or reconnecting it. Fails when the session is not connected.
+   */
+  async withExistingChannel<T>(
+    sessionId: string,
+    operation: (sftp: SFTPWrapper) => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    signal?.throwIfAborted()
+    const release = this.pool.retainConnected(sessionId)
+    if (!release) throw new Error('会话尚未连接，无法读取目录')
+    // The pool's release function is idempotent and tied to this connection.
+    // A stalled read must not keep SSH alive beyond the navigation deadline.
+    signal?.addEventListener('abort', release, { once: true })
+    const client = this.pool.getConnectedClient(sessionId)
+    try {
+      if (!client) throw new Error('会话尚未连接，无法读取目录')
+      const channel = await this.getChannel(sessionId, client)
+      signal?.throwIfAborted()
+      return await operation(channel)
+    } finally {
+      signal?.removeEventListener('abort', release)
+      release()
+    }
+  }
+
+  /** Only explicit browsing may connect. Refreshes and bookmarks must borrow a live client. */
+  async listDirectory(
+    sessionId: string,
+    allowConnect: boolean,
+    read: (sftp: SFTPWrapper) => Promise<SftpListing>,
+    signal?: AbortSignal
+  ): Promise<SftpListing> {
+    const client = this.pool.getConnectedClient(sessionId)
+    if (!client && allowConnect) return this.withChannel(sessionId, read)
+    if (!client) throw new Error('会话尚未连接，无法读取目录')
+    const listing = await this.withExistingChannel(sessionId, read, signal)
+    signal?.throwIfAborted()
+    if (client !== this.pool.getConnectedClient(sessionId)) {
+      throw new Error('连接已断开，未切换目录。重新连接后请再次打开书签')
+    }
+    // Keep only recent successful paths, never directory contents. A new SSH
+    // client for the same session cannot inherit the previous client's paths.
+    const paths = this.browsed.get(client) ?? new Set<string>()
+    paths.delete(listing.path)
+    paths.add(listing.path)
+    if (paths.size > 50) paths.delete(paths.values().next().value!)
+    this.browsed.set(client, paths)
+    return listing
+  }
+
+  hasBrowsed(sessionId: string, path: string): boolean {
+    const client = this.pool.getConnectedClient(sessionId)
+    return !!client && this.browsed.get(client)?.has(path) === true
+  }
+
+  private async getChannel(sessionId: string, client: Client): Promise<SFTPWrapper> {
+    const existing = this.channels.get(sessionId)
+    if (existing) return existing
+    const promise = this.openChannel(sessionId, client)
     this.channels.set(sessionId, promise)
     try {
       return await promise
@@ -37,7 +102,7 @@ export class SftpConnectionManager extends EventEmitter {
     }
   }
 
-  /** Returns the already-open channel for a session without triggering a reconnect. */
+  /** Returns the already-open channel for cleanup without triggering a reconnect. */
   async peekChannel(sessionId: string): Promise<SFTPWrapper | null> {
     const pending = this.channels.get(sessionId)
     if (!pending) return null
@@ -48,86 +113,47 @@ export class SftpConnectionManager extends EventEmitter {
     }
   }
 
-  private async openChannel(sessionId: string): Promise<SFTPWrapper> {
-    const client = await sshPool.acquire(sessionId)
-    let released = false
-    const release = (): void => {
-      if (released) return
-      released = true
-      sshPool.release(sessionId)
-    }
-    try {
-      const sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
-        client.sftp((err, wrapper) => {
-          if (err) reject(err)
-          else resolve(wrapper)
-        })
-      })
-      this.releases.set(sftp, release)
-      this.active.add(sftp)
-      const drop = (): void => this.forget(sessionId, sftp)
-      sftp.on('error', drop)
-      sftp.on('close', drop)
-      sftp.on('end', drop)
-      return sftp
-    } catch (err) {
-      release()
-      throw err
-    }
+  private async openChannel(sessionId: string, client: Client): Promise<SFTPWrapper> {
+    const { promise, resolve, reject } = Promise.withResolvers<SFTPWrapper>()
+    client.sftp((err, wrapper) => {
+      if (err) reject(err)
+      else resolve(wrapper)
+    })
+    const sftp = await promise
+    this.active.add(sftp)
+    const drop = (): void => this.forget(sessionId, sftp)
+    sftp.on('error', drop)
+    sftp.on('close', drop)
+    sftp.on('end', drop)
+    return sftp
   }
 
   private forget(sessionId: string, sftp: SFTPWrapper): void {
-    if (!this.active.has(sftp)) return
-    this.active.delete(sftp)
+    if (!this.active.delete(sftp)) return
     const pending = this.channels.get(sessionId)
     if (pending) {
-      this.channels.delete(sessionId)
-      void pending.then(
-        (ch) => {
-          if (ch === sftp) this.releaseChannel(ch)
-        },
-        () => undefined
-      )
-    } else {
-      this.releaseChannel(sftp)
+      void pending.then((ch) => {
+        if (ch === sftp && this.channels.get(sessionId) === pending) {
+          this.channels.delete(sessionId)
+          this.emit('channelClosed', sessionId)
+        }
+      }, () => undefined)
     }
-    this.emit('channelClosed', sessionId)
-  }
-
-  private releaseChannel(sftp: SFTPWrapper): void {
-    const release = this.releases.get(sftp)
-    if (!release) return
-    this.releases.delete(sftp)
-    release()
-  }
-
-  private handleDisconnected(sessionId: string): void {
-    const pending = this.channels.get(sessionId)
-    if (!pending) return
-    this.channels.delete(sessionId)
-    void pending.then(
-      (sftp) => {
-        this.active.delete(sftp)
-        this.releaseChannel(sftp)
-      },
-      () => undefined
-    )
   }
 
   closeSession(sessionId: string): void {
     const pending = this.channels.get(sessionId)
     if (!pending) return
     this.channels.delete(sessionId)
+    this.emit('channelClosed', sessionId)
     void pending.then(
       (sftp) => {
-        if (!this.active.has(sftp)) return
-        this.active.delete(sftp)
+        if (!this.active.delete(sftp)) return
         try {
           sftp.end()
         } catch {
           // Ignore teardown errors.
         }
-        this.releaseChannel(sftp)
       },
       () => undefined
     )

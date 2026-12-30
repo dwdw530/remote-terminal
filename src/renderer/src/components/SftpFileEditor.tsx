@@ -9,10 +9,18 @@ import { t, useLanguage } from '../i18n'
 interface SftpFileEditorProps {
   sessionId: string
   path: string
+  detached?: boolean
   onClose: () => void
   onSaved?: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
   onDirtyChange?: (dirty: boolean) => void
+  /** Explicit attach action: selected lines when a selection exists, otherwise the whole file. */
+  onAttachSnippet?: (
+    sessionId: string,
+    path: string,
+    startLine?: number,
+    endLine?: number
+  ) => void
 }
 
 interface ConflictState {
@@ -36,10 +44,12 @@ function formatSize(bytes: number): string {
 export function SftpFileEditor({
   sessionId,
   path,
+  detached = false,
   onClose,
   onSaved,
   onNotice,
-  onDirtyChange
+  onDirtyChange,
+  onAttachSnippet
 }: SftpFileEditorProps): React.JSX.Element {
   useLanguage()
   const [loading, setLoading] = useState(true)
@@ -97,7 +107,7 @@ export function SftpFileEditor({
 
   const save = useCallback(
     async (force: boolean) => {
-      if (saving || loading || error) return
+      if (detached || saving || loading || error) return
       setSaving(true)
       const res = await window.remoteApi.sftp.saveFile({
         sessionId,
@@ -135,7 +145,7 @@ export function SftpFileEditor({
       onNotice?.(t('已保存：{path}', { path }))
       onSaved?.()
     },
-    [saving, loading, error, sessionId, path, content, encoding, eol, bom, size, mtime, onNotice, onSaved]
+    [detached, saving, loading, error, sessionId, path, content, encoding, eol, bom, size, mtime, onNotice, onSaved]
   )
 
   function handleClose(): void {
@@ -178,7 +188,12 @@ export function SftpFileEditor({
         </div>
         {loading && <div className="editor-state">{t('正在读取远端文件…')}</div>}
         {!loading && error && <div className="editor-state editor-error">{error}</div>}
-        {conflict && (
+        {detached && (
+          <div role="alert" className="editor-state editor-error">
+            {t('会话目标已变化，已停止远端读写。请复制需要保留的内容后关闭。')}
+          </div>
+        )}
+        {!detached && conflict && (
           <div className="editor-conflict">
             <span>
               {t('远端文件在打开后已被修改（{meta}），保存已阻断。', {
@@ -211,6 +226,7 @@ export function SftpFileEditor({
             ref={textareaRef}
             className="editor-textarea mono"
             value={content}
+            readOnly={detached}
             spellCheck={false}
             onChange={(e) => {
               setContent(e.target.value)
@@ -223,10 +239,34 @@ export function SftpFileEditor({
           <button type="button" className="btn-ghost" onClick={handleClose}>
             {t('关闭')}
           </button>
+          {onAttachSnippet && (
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={loading || !!error}
+              title={t('将选中行（没有选区时为整个文件）作为附件材料交给 Agent；采集时才会读取远端')}
+              onClick={() => {
+                const el = textareaRef.current
+                let startLine: number | undefined
+                let endLine: number | undefined
+                if (el && el.selectionStart !== el.selectionEnd) {
+                  const posStart = Math.min(el.selectionStart, el.selectionEnd)
+                  const posEnd = Math.max(el.selectionStart, el.selectionEnd)
+                  startLine = content.slice(0, posStart).split('\n').length
+                  const adjustedEnd =
+                    posEnd > posStart && content[posEnd - 1] === '\n' ? posEnd - 1 : posEnd
+                  endLine = Math.max(startLine, content.slice(0, adjustedEnd).split('\n').length)
+                }
+                onAttachSnippet(sessionId, path, startLine, endLine)
+              }}
+            >
+              {t('附加片段到 Agent')}
+            </button>
+          )}
           <button
             type="button"
             className="btn-primary"
-            disabled={loading || !!error || saving || !dirty}
+            disabled={detached || loading || !!error || saving || !dirty}
             onClick={() => void save(false)}
             title={t('保存 (Ctrl+S)')}
           >

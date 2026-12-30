@@ -117,6 +117,24 @@ export const TOOL_DEFINITIONS: ChatFunctionDef[] = [
     }
   },
   {
+    name: 'verify_check',
+    description:
+      'Run one user-confirmed read-only verification check by its check_id (only check_id is accepted; ' +
+      'definitions, commands and expected conditions are fixed by the user before the run and cannot be supplied by the model). ' +
+      'Use after any state change to re-verify; a check result never makes a failed check pass.',
+    parameters: {
+      type: 'object',
+      properties: {
+        check_id: {
+          type: 'string',
+          description: 'User-confirmed verification check id (for example check-1)'
+        }
+      },
+      required: ['check_id'],
+      additionalProperties: false
+    }
+  },
+  {
     name: 'update_plan',
     description: 'Maintain a visible task plan with statuses pending/in_progress/done/blocked.',
     parameters: {

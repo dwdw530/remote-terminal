@@ -76,7 +76,7 @@ interface PendingConflict {
 }
 
 export class SftpManager extends EventEmitter {
-  private homeCache = new Map<string, string>()
+  private readonly homeCache = new WeakMap<SFTPWrapper, string>()
   private transfers = new Map<string, WorkingTransfer>()
   private queue: string[] = []
   private running = 0
@@ -86,9 +86,6 @@ export class SftpManager extends EventEmitter {
 
   constructor() {
     super()
-    sftpConnection.on('channelClosed', (sessionId: string) => {
-      this.homeCache.delete(sessionId)
-    })
     sshPool.on('state', (sessionId: string, state: string, message?: string) => {
       if (state === 'disconnected') {
         this.handleSessionDisconnected(sessionId, message || 'SSH 连接已断开')
@@ -96,11 +93,23 @@ export class SftpManager extends EventEmitter {
     })
   }
 
-  async listRemote(sessionId: string, target?: string): Promise<SftpListing> {
+  async listRemote(
+    sessionId: string,
+    target?: string,
+    allowConnect = false,
+    signal?: AbortSignal
+  ): Promise<SftpListing> {
     if (!sessionId) throw new Error('缺少会话 ID')
-    const sftp = await sftpConnection.getChannel(sessionId)
-    let dir = target && target.trim() ? normalizeRemotePath(target) : await this.homeDirectory(sessionId, sftp)
-    dir = await realpathRemote(sftp, dir)
+    return sftpConnection.listDirectory(sessionId, allowConnect, async (sftp) => {
+      const dir = target?.trim()
+        ? await realpathRemote(sftp, normalizeRemotePath(target))
+        : await this.homeDirectory(sftp)
+      signal?.throwIfAborted()
+      return this.readRemoteDirectory(sftp, dir)
+    }, signal)
+  }
+
+  private async readRemoteDirectory(sftp: SFTPWrapper, dir: string): Promise<SftpListing> {
     const raw = await readdirRemote(sftp, dir)
     const entries: SftpEntry[] = []
     for (const item of raw) {
@@ -131,12 +140,12 @@ export class SftpManager extends EventEmitter {
     }
   }
 
-  private async homeDirectory(sessionId: string, sftp: SFTPWrapper): Promise<string> {
-    const cached = this.homeCache.get(sessionId)
+  private async homeDirectory(sftp: SFTPWrapper): Promise<string> {
+    const cached = this.homeCache.get(sftp)
     if (cached) return cached
     const real = normalizeRemotePath(await realpathRemote(sftp, '.'))
     const home = real || '/'
-    this.homeCache.set(sessionId, home)
+    this.homeCache.set(sftp, home)
     return home
   }
 
@@ -146,29 +155,30 @@ export class SftpManager extends EventEmitter {
       throw new Error('请选择要上传的本地文件或目录')
     }
     const remoteDir = normalizeRemotePath(input.remoteDir)
-    const sftp = await sftpConnection.getChannel(input.sessionId)
-    const dirStat = await statRemote(sftp, remoteDir)
-    if (!dirStat.isDirectory) throw new Error('远端目标不是目录')
+    return sftpConnection.withChannel(input.sessionId, async (sftp) => {
+      const dirStat = await statRemote(sftp, remoteDir)
+      if (!dirStat.isDirectory) throw new Error('远端目标不是目录')
 
-    const batch = this.startBatch(input.sessionId, input.conflictPolicy || 'ask')
-    const ids: string[] = []
-    for (const localPath of input.localPaths) {
-      const absLocal = path.resolve(localPath)
-      const stat = await fs.promises.stat(absLocal)
-      const name = path.basename(absLocal)
-      const item = this.createItem(
-        input.sessionId,
-        'upload',
-        stat.isDirectory() ? 'directory' : 'file',
-        name,
-        absLocal,
-        path.posix.join(remoteDir, name),
-        stat.isDirectory() ? 0 : stat.size
-      )
-      this.enqueue({ item, batchId: batch.id, controller: new AbortController() })
-      ids.push(item.id)
-    }
-    return ids
+      const batch = this.startBatch(input.sessionId, input.conflictPolicy || 'ask')
+      const ids: string[] = []
+      for (const localPath of input.localPaths) {
+        const absLocal = path.resolve(localPath)
+        const stat = await fs.promises.stat(absLocal)
+        const name = path.basename(absLocal)
+        const item = this.createItem(
+          input.sessionId,
+          'upload',
+          stat.isDirectory() ? 'directory' : 'file',
+          name,
+          absLocal,
+          path.posix.join(remoteDir, name),
+          stat.isDirectory() ? 0 : stat.size
+        )
+        this.enqueue({ item, batchId: batch.id, controller: new AbortController() })
+        ids.push(item.id)
+      }
+      return ids
+    })
   }
 
   async download(input: SftpDownloadInput): Promise<string[]> {
@@ -180,44 +190,46 @@ export class SftpManager extends EventEmitter {
     const localDir = path.resolve(input.localDir)
     const localStat = await fs.promises.stat(localDir).catch(() => null)
     if (!localStat || !localStat.isDirectory) throw new Error('本地目标不是目录')
-    const sftp = await sftpConnection.getChannel(input.sessionId)
-    const batch = this.startBatch(input.sessionId, input.conflictPolicy || 'ask')
-    const ids: string[] = []
+    return sftpConnection.withChannel(input.sessionId, async (sftp) => {
+      const batch = this.startBatch(input.sessionId, input.conflictPolicy || 'ask')
+      const ids: string[] = []
 
-    for (const rawRemote of input.remotePaths) {
-      let remotePath = rawRemote.trim()
-      if (!remotePath) continue
-      if (!remotePath.startsWith('/')) {
-        const home = await this.homeDirectory(input.sessionId, sftp)
-        remotePath = path.posix.join(home, remotePath)
+      for (const rawRemote of input.remotePaths) {
+        let remotePath = rawRemote.trim()
+        if (!remotePath) continue
+        if (!remotePath.startsWith('/')) {
+          const home = await this.homeDirectory(sftp)
+          remotePath = path.posix.join(home, remotePath)
+        }
+        remotePath = normalizeRemotePath(remotePath)
+        const stat = await statRemote(sftp, remotePath)
+        const name = remoteBasename(remotePath)
+        const item = this.createItem(
+          input.sessionId,
+          'download',
+          stat.isDirectory ? 'directory' : 'file',
+          name,
+          path.join(localDir, name),
+          remotePath,
+          stat.isDirectory ? 0 : stat.size
+        )
+        this.enqueue({ item, batchId: batch.id, controller: new AbortController() })
+        ids.push(item.id)
       }
-      remotePath = normalizeRemotePath(remotePath)
-      const stat = await statRemote(sftp, remotePath)
-      const name = remoteBasename(remotePath)
-      const item = this.createItem(
-        input.sessionId,
-        'download',
-        stat.isDirectory ? 'directory' : 'file',
-        name,
-        path.join(localDir, name),
-        remotePath,
-        stat.isDirectory ? 0 : stat.size
-      )
-      this.enqueue({ item, batchId: batch.id, controller: new AbortController() })
-      ids.push(item.id)
-    }
-    return ids
+      return ids
+    })
   }
 
   async createDirectory(sessionId: string, dir: string, name: string): Promise<string> {
     if (!sessionId) throw new Error('缺少会话 ID')
     const parent = normalizeRemotePath(dir)
     const target = joinRemoteName(parent, name.trim())
-    const sftp = await sftpConnection.getChannel(sessionId)
-    const existing = await statRemoteOptional(sftp, target)
-    if (existing) throw new Error('同名文件或目录已存在')
-    await mkdirpRemote(sftp, target)
-    return target
+    return sftpConnection.withChannel(sessionId, async (sftp) => {
+      const existing = await statRemoteOptional(sftp, target)
+      if (existing) throw new Error('同名文件或目录已存在')
+      await mkdirpRemote(sftp, target)
+      return target
+    })
   }
 
   async renameEntry(sessionId: string, sourcePath: string, newName: string): Promise<string> {
@@ -226,33 +238,35 @@ export class SftpManager extends EventEmitter {
     const parent = remoteDirname(from)
     const to = joinRemoteName(parent, newName.trim())
     if (to === from) return to
-    const sftp = await sftpConnection.getChannel(sessionId)
-    const source = await lstatRemoteOptional(sftp, from)
-    if (!source) throw new Error('源文件或目录不存在')
-    const existing = await lstatRemoteOptional(sftp, to)
-    if (existing) throw new Error('目标名称已存在')
-    await renameReplaceRemote(sftp, from, to)
-    return to
+    return sftpConnection.withChannel(sessionId, async (sftp) => {
+      const source = await lstatRemoteOptional(sftp, from)
+      if (!source) throw new Error('源文件或目录不存在')
+      const existing = await lstatRemoteOptional(sftp, to)
+      if (existing) throw new Error('目标名称已存在')
+      await renameReplaceRemote(sftp, from, to)
+      return to
+    })
   }
 
   async deleteEntries(sessionId: string, paths: string[]): Promise<number> {
     if (!sessionId) throw new Error('缺少会话 ID')
     if (!Array.isArray(paths) || paths.length === 0) throw new Error('请选择要删除的文件或目录')
-    const sftp = await sftpConnection.getChannel(sessionId)
-    let removed = 0
-    for (const rawPath of paths) {
-      const target = normalizeRemotePath(rawPath)
-      if (target === '/') throw new Error('不允许删除根目录')
-      const stat = await lstatRemoteOptional(sftp, target)
-      if (!stat) continue
-      if (stat.isDirectory && !stat.isSymlink) {
-        await this.removeRemoteTree(sftp, target)
-      } else {
-        await unlinkRemote(sftp, target)
+    return sftpConnection.withChannel(sessionId, async (sftp) => {
+      let removed = 0
+      for (const rawPath of paths) {
+        const target = normalizeRemotePath(rawPath)
+        if (target === '/') throw new Error('不允许删除根目录')
+        const stat = await lstatRemoteOptional(sftp, target)
+        if (!stat) continue
+        if (stat.isDirectory && !stat.isSymlink) {
+          await this.removeRemoteTree(sftp, target)
+        } else {
+          await unlinkRemote(sftp, target)
+        }
+        removed += 1
       }
-      removed += 1
-    }
-    return removed
+      return removed
+    })
   }
 
   private async removeRemoteTree(sftp: SFTPWrapper, dir: string): Promise<void> {
@@ -272,60 +286,62 @@ export class SftpManager extends EventEmitter {
   async readFile(input: SftpReadFileInput): Promise<SftpReadFileResult> {
     if (!input.sessionId) throw new Error('缺少会话 ID')
     const target = normalizeRemotePath(input.path)
-    const sftp = await sftpConnection.getChannel(input.sessionId)
-    const stat = await statRemote(sftp, target)
-    if (!stat.isFile) throw new Error('只能编辑普通文件')
-    const buf = await readRemoteFile(sftp, target, 2 * 1024 * 1024)
-    const decoded = decodeTextBuffer(buf)
-    return {
-      path: target,
-      content: decoded.content,
-      encoding: decoded.encoding,
-      eol: decoded.eol,
-      bom: decoded.bom,
-      size: stat.size,
-      mtime: stat.mtime * 1000
-    }
+    return sftpConnection.withChannel(input.sessionId, async (sftp) => {
+      const stat = await statRemote(sftp, target)
+      if (!stat.isFile) throw new Error('只能编辑普通文件')
+      const buf = await readRemoteFile(sftp, target, 2 * 1024 * 1024)
+      const decoded = decodeTextBuffer(buf)
+      return {
+        path: target,
+        content: decoded.content,
+        encoding: decoded.encoding,
+        eol: decoded.eol,
+        bom: decoded.bom,
+        size: stat.size,
+        mtime: stat.mtime * 1000
+      }
+    })
   }
 
   async saveFile(input: SftpSaveFileInput): Promise<SftpSaveFileResult> {
     if (!input.sessionId) throw new Error('缺少会话 ID')
     const target = normalizeRemotePath(input.path)
-    const sftp = await sftpConnection.getChannel(input.sessionId)
-    const stat = await statRemoteOptional(sftp, target)
-    const remoteMtime = stat ? stat.mtime * 1000 : 0
-    const expectedMtime = Number.isFinite(input.expectedMtime) ? Math.floor(input.expectedMtime / 1000) * 1000 : 0
-    const unchanged =
-      stat !== null &&
-      stat.isFile &&
-      stat.size === input.expectedSize &&
-      Math.abs(remoteMtime - expectedMtime) < 1000
-    if (!input.force && !unchanged) {
-      return {
-        status: 'conflict',
-        remoteExists: stat !== null,
-        remoteSize: stat ? stat.size : 0,
-        remoteMtime
-      }
-    }
-    const data = encodeText(input.content, input.encoding, input.eol, input.bom)
-    const tempPath = `${target}.${randomUUID()}.part`
-    try {
-      await writeRemoteFile(sftp, tempPath, data)
-      await renameReplaceRemote(sftp, tempPath, target)
-    } catch (err) {
-      const peek = await sftpConnection.peekChannel(input.sessionId).catch(() => null)
-      if (peek) {
-        try {
-          await unlinkRemote(peek, tempPath)
-        } catch {
-          // Temporary file may not have been created.
+    return sftpConnection.withChannel<SftpSaveFileResult>(input.sessionId, async (sftp) => {
+      const stat = await statRemoteOptional(sftp, target)
+      const remoteMtime = stat ? stat.mtime * 1000 : 0
+      const expectedMtime = Number.isFinite(input.expectedMtime) ? Math.floor(input.expectedMtime / 1000) * 1000 : 0
+      const unchanged =
+        stat !== null &&
+        stat.isFile &&
+        stat.size === input.expectedSize &&
+        Math.abs(remoteMtime - expectedMtime) < 1000
+      if (!input.force && !unchanged) {
+        return {
+          status: 'conflict',
+          remoteExists: stat !== null,
+          remoteSize: stat ? stat.size : 0,
+          remoteMtime
         }
       }
-      throw err
-    }
-    const saved = await statRemote(sftp, target)
-    return { status: 'saved', size: saved.size, mtime: saved.mtime * 1000 }
+      const data = encodeText(input.content, input.encoding, input.eol, input.bom)
+      const tempPath = `${target}.${randomUUID()}.part`
+      try {
+        await writeRemoteFile(sftp, tempPath, data)
+        await renameReplaceRemote(sftp, tempPath, target)
+      } catch (err) {
+        const peek = await sftpConnection.peekChannel(input.sessionId).catch(() => null)
+        if (peek) {
+          try {
+            await unlinkRemote(peek, tempPath)
+          } catch {
+            // Temporary file may not have been created.
+          }
+        }
+        throw err
+      }
+      const saved = await statRemote(sftp, target)
+      return { status: 'saved', size: saved.size, mtime: saved.mtime * 1000 }
+    })
   }
 
   private startBatch(sessionId: string, policy: ConflictPolicy): BatchState {
@@ -398,9 +414,10 @@ export class SftpManager extends EventEmitter {
       this.setTransferState(transfer, transfer.disconnectReason ? 'failed' : 'cancelled', transfer.disconnectReason)
       return
     }
-    const sftp = await sftpConnection.getChannel(item.sessionId)
-    if (item.kind === 'directory') await this.runDirectory(transfer, sftp)
-    else await this.runFile(transfer, sftp)
+    await sftpConnection.withChannel(item.sessionId, async (sftp) => {
+      if (item.kind === 'directory') await this.runDirectory(transfer, sftp)
+      else await this.runFile(transfer, sftp)
+    })
   }
 
   private async runDirectory(transfer: WorkingTransfer, sftp: SFTPWrapper): Promise<void> {
@@ -453,7 +470,7 @@ export class SftpManager extends EventEmitter {
       }
       this.setTransferState(transfer, 'completed', undefined, 0)
     } catch (err) {
-      this.failTransfer(transfer, err)
+      await this.failTransfer(transfer, err)
     }
   }
 
@@ -532,7 +549,7 @@ export class SftpManager extends EventEmitter {
       }
       this.setTransferState(transfer, 'completed', undefined, item.size)
     } catch (err) {
-      this.failTransfer(transfer, err)
+      await this.failTransfer(transfer, err)
     }
   }
 
@@ -819,7 +836,6 @@ export class SftpManager extends EventEmitter {
 
   /** Called by the pool hook when a session's SSH connection drops. */
   handleSessionDisconnected(sessionId: string, message: string): void {
-    this.homeCache.delete(sessionId)
     for (const conflict of [...this.conflicts.values()]) {
       if (conflict.request.sessionId === sessionId) conflict.resolve('cancel')
     }

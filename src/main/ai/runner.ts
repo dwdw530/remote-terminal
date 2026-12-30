@@ -4,6 +4,7 @@ import type {
   AiApprovalDecision,
   AiApprovalInput,
   AiApprovalRequest,
+  AiAttachmentKind,
   AiAuditEntry,
   AiHistoryMessage,
   AiPlanStep,
@@ -11,12 +12,21 @@ import type {
   AiProxyMode,
   AiQuestionInput,
   AiQuestionRequest,
+  AiResolvedAttachment,
   AiRiskLevel,
   AiRunEvent,
+  AiRunPhase,
+  AiRunProgress,
   AiRunSnapshot,
   AiRunStatus,
   AiSendInput,
+  AiStopReason,
+  AiTaskRecordSaveState,
+  AiTaskVerification,
   AiToolCallInfo,
+  AiToolOutcomeKind,
+  AiVerificationCheckDefinition,
+  AiVerificationCheckResult,
   AiWritePreview,
   ExecInput,
   ExecResult,
@@ -24,6 +34,7 @@ import type {
   SessionNetworkContext
 } from '@shared/types'
 import {
+  assessCommandRisk,
   assessToolRisk,
   isSensitivePath,
   isSensitiveReadPath,
@@ -35,8 +46,24 @@ import {
 import { getToolDefinition, TOOL_DEFINITIONS } from './toolDefs.ts'
 import { summarizeCallOutput } from './llm.ts'
 import { formatSessionNetworkContext } from './networkContext.ts'
+import {
+  AI_ATTACHMENT_LIMITS,
+  ATTACHMENT_BUDGET_ERROR,
+  attachmentHistorySummary,
+  evaluateAttachmentContextBudget,
+  formatAttachmentPromptBlock,
+  totalAttachmentUtf8Bytes
+} from '../../shared/aiAttachments.ts'
+import {
+  computeVerificationState,
+  evaluateVerificationCheck,
+  findConfirmedCheck,
+  normalizeVerificationChecks,
+  staleReasonForResult
+} from './verification.ts'
 import { buildWritePreview, evaluateWriteBaseline } from './writePreview.ts'
 import type { WritePreviewBaseline, WriteTargetInspection } from './writePreview.ts'
+import { TaskRecorder, runErrorCode, verificationStatusOf } from './taskRecord.ts'
 import type { ChatCompletionResult, ChatFunctionDef, ChatMessage, FetchLike } from './llm'
 import type { PaginatedOutput, ToolContext, ToolExecutionResult } from './tools'
 
@@ -69,6 +96,7 @@ const REMOTE_DATA_TOOL_NAMES = new Set([
 
 export interface AiSshPool {
   connectionId(sessionId: string): number | null
+  retainConnected?(sessionId: string): (() => void) | null
   execIfConnected(input: ExecInput): Promise<{ connectionId: number; result: ExecResult } | null>
   cancelExec(execId: unknown): boolean
   on(event: 'state', listener: (sessionId: string, state: string) => void): unknown
@@ -120,6 +148,10 @@ export interface AgentRunnerDeps {
   shouldSaveHistory?: () => boolean
   /** Returns true when the conversation exists and belongs to the given host. */
   conversationExists?: (sessionId: string, conversationId: string) => boolean
+  /** Synchronous provider context limit lookup used to validate attachment budget before a run. */
+  getProviderContextLimit?: (providerId: string) => number | null
+  /** Current target host address for a session; used to invalidate checks after host edits. */
+  getSessionHost?: (sessionId: string) => string | null
   createFetch?: (proxyMode: AiProxyMode, proxyUrl: string) => FetchLike
   getMonitorSnapshot?: (
     sessionId: string,
@@ -137,6 +169,9 @@ export interface AgentRunnerDeps {
   ) => Promise<WriteTargetInspection>
   translate?: (message: string) => string
   getLanguage?: () => 'en' | 'zh'
+  /** Test-only overrides; production uses the fixed 5-minute / 12-round limits. */
+  runTimeLimitMs?: number
+  runRoundLimit?: number
 }
 
 let productionDeps: AgentRunnerDeps | null = null
@@ -298,21 +333,22 @@ export function wrapUntrustedToolOutput(toolName: string, text: string): string 
   return `<untrusted_remote_output tool="${safeTool}">\n${escaped}\n</untrusted_remote_output>`
 }
 
-/**
- * Compresses old turns when the transcript approaches the model context budget.
- * Keeps the system prompt, original goal, current plan summary and the recent
- * turns, and never splits an assistant tool_call from its tool results.
- */
-export function compressContextMessages(
+export interface ContextCompressionResult {
+  messages: ChatMessage[]
+  /** Older messages omitted by this compression pass (0 when nothing was compressed). */
+  omitted: number
+}
+
+export function compressContextMessagesDetailed(
   messages: ChatMessage[],
   contextLimit: number,
   prompt: string,
   steps: AiPlanStep[]
-): ChatMessage[] {
+): ContextCompressionResult {
   const maxChars = Math.max(16_000, Math.min(400_000, contextLimit * 3))
   const sizeOf = (m: ChatMessage): number => ('content' in m ? m.content.length : 0)
   let total = messages.reduce((sum, m) => sum + sizeOf(m), 0)
-  if (total <= maxChars) return messages
+  if (total <= maxChars) return { messages, omitted: 0 }
 
   const target = Math.floor(maxChars * 0.8)
   // Drop a prefix of the transcript, never splitting an assistant tool_call from its tool results.
@@ -347,7 +383,21 @@ export function compressContextMessages(
         `\n用户原始目标：${redactSensitive(prompt).slice(0, 2000)}${planText}`
     }
   ]
-  return [...compressed, ...messages.slice(start)]
+  return { messages: [...compressed, ...messages.slice(start)], omitted: omitted.length }
+}
+
+/**
+ * Compresses old turns when the transcript approaches the model context budget.
+ * Keeps the system prompt, original goal, current plan summary and the recent
+ * turns, and never splits an assistant tool_call from its tool results.
+ */
+export function compressContextMessages(
+  messages: ChatMessage[],
+  contextLimit: number,
+  prompt: string,
+  steps: AiPlanStep[]
+): ChatMessage[] {
+  return compressContextMessagesDetailed(messages, contextLimit, prompt, steps).messages
 }
 
 /* ------------------------------------------------------------------ */
@@ -383,6 +433,44 @@ const SYSTEM_PROMPT_EN = [
 ].join('\n')
 
 /* ------------------------------------------------------------------ */
+/* Verification instructions for the model                             */
+/* ------------------------------------------------------------------ */
+
+function buildVerificationInstruction(
+  run: { verification: { definitions: AiVerificationCheckDefinition[] } },
+  language: 'en' | 'zh'
+): string {
+  const defs = run.verification.definitions
+  if (defs.length === 0) {
+    return language === 'en'
+      ? '[Verification] No user-confirmed verification checks were configured for this run. Do not claim the task is verified; state that the acceptance status is unverified.'
+      : '【验收检查】本次运行未配置用户确认的验收项；最终验收状态为未验证，不要宣称已验证。'
+  }
+  const lines = defs.map((d) => {
+    const cond = d.expectedOutputContains
+      ? language === 'en'
+        ? `, output must contain literal ${JSON.stringify(d.expectedOutputContains)}`
+        : `，输出需包含字面条件 ${JSON.stringify(d.expectedOutputContains)}`
+      : ''
+    return language === 'en'
+      ? `- ${d.id}: command ${JSON.stringify(d.command)} (cwd ${d.cwd}, expected exit code ${d.expectedExitCode}${cond})`
+      : `- ${d.id}：命令 ${JSON.stringify(d.command)}（执行目录 ${d.cwd}，预期退出码 ${d.expectedExitCode}${cond}）`
+  })
+  if (language === 'en') {
+    return (
+      '[Verification] The user confirmed these read-only checks before the run. Definitions are fixed; you cannot add or change them.\n' +
+      lines.join('\n') +
+      '\nUse verify_check(check_id) to run a check. After any state change (write_file or mutating command) you must re-run verify_check. Never claim a check passed on your own; report actual check results honestly. A check that only specifies an exit code only verifies that exit code, not overall system health.'
+    )
+  }
+  return (
+    '【验收检查】用户已在运行前确认以下只读验收检查，定义固定，不能新增或修改：\n' +
+    lines.join('\n') +
+    '\n请使用 verify_check(check_id) 执行检查。任何状态变更（write_file 或写操作命令）之后必须重新运行 verify_check 复查。不要自行宣称验证通过，最终回答中如实列出每个检查的实际结果。仅以退出码为条件的检查只验证退出码，不代表整体健康。'
+  )
+}
+
+/* ------------------------------------------------------------------ */
 /* Persistence helpers (production DB via configured deps)             */
 /* ------------------------------------------------------------------ */
 
@@ -395,9 +483,20 @@ export function recoverInterruptedRuns(): void {
   const db = requireProductionDb()
   if (!db) return
   const now = new Date().toISOString()
-  db.prepare(
-    `UPDATE ai_runs SET status = 'interrupted', error = ?, ended_at = ? WHERE status = 'running'`
-  ).run('应用重启导致运行中断', now)
+  try {
+    db.prepare(
+      `UPDATE ai_runs SET status = 'interrupted', error = ?, stop_reason = ?, ended_at = ? WHERE status = 'running'`
+    ).run('app_restart', 'app_restart', now)
+  } catch {
+    // Pre-v7 schema fallback: still mark interrupted without the new columns.
+    try {
+      db.prepare(
+        `UPDATE ai_runs SET status = 'interrupted', error = ?, ended_at = ? WHERE status = 'running'`
+      ).run('app_restart', now)
+    } catch {
+      // Best-effort recovery.
+    }
+  }
 }
 
 export function listAuditLog(limit = 100): AiAuditEntry[] {
@@ -436,11 +535,20 @@ export function listAuditLog(limit = 100): AiAuditEntry[] {
 interface PendingApproval {
   request: AiApprovalRequest
   resolve: (decision: 'approved' | 'rejected') => void
+  /** True when released by system termination rather than the user. */
+  cancelledBySystem?: boolean
 }
 
 interface PendingQuestion {
   request: AiQuestionRequest
   resolve: (answer: string) => void
+  cancelledBySystem?: boolean
+}
+
+interface RunVerificationState {
+  definitions: AiVerificationCheckDefinition[]
+  results: AiVerificationCheckResult[]
+  changeGeneration: number
 }
 
 interface ActiveRun {
@@ -450,6 +558,8 @@ interface ActiveRun {
   conversationId: string
   persistHistory: boolean
   prompt: string
+  /** Prompt text persisted to history (raw prompt + attachment source summary, no bodies). */
+  historyPrompt: string
   analyzeOnly: boolean
   terminalId?: string
   controller: AbortController
@@ -465,6 +575,155 @@ interface ActiveRun {
   endedAt?: number
   timer?: NodeJS.Timeout
   userMessageId?: number | null
+  verification: RunVerificationState
+  attachments: AiResolvedAttachment[]
+  attachmentSummaries: Array<{
+    id: string
+    kind: AiAttachmentKind
+    hostName: string
+    sourceLabel: string
+    capturedAt: number
+    charCount: number
+    truncated: boolean
+    redacted: boolean
+  }>
+  roundLimit: number
+  timeLimitMs: number
+  round: number
+  progress: {
+    revision: number
+    phase: AiRunPhase
+    phaseStartedAt: number
+    round: number
+    toolCount: number
+    omittedMessages: number
+    checkIndex?: number
+    checkCount?: number
+    lastActivityAt: number
+  }
+  lastProgressKey: string
+  stopReason?: AiStopReason
+  /** True once the terminal status has been published (terminal emitted at most once). */
+  finalized: boolean
+  /** Terminal verification frozen at finish time; subsequent reads reuse it. */
+  frozenVerification?: AiTaskVerification
+  recordState: AiTaskRecordSaveState
+  /** True when an ai_runs row for this run exists in the database. */
+  recordSaved: boolean
+  /** True when any summary/terminal write failed (record is incomplete). */
+  recordIncomplete?: boolean
+  recorder: TaskRecorder
+}
+
+const ATTACHMENT_KINDS = new Set<AiAttachmentKind>([
+  'terminal_selection',
+  'terminal_recent',
+  'file_snippet',
+  'monitor_snapshot',
+  'tool_result'
+])
+
+type ExecLikeOutcome = {
+  kind?: AiToolOutcomeKind
+  exitCode?: number | null
+  timedOut?: boolean
+  cancelled?: boolean
+  truncated?: boolean
+  resultUnknown?: boolean
+  wrote?: boolean
+  stdout?: string
+  stderr?: string
+}
+
+function deriveOutcomeFromResult(result: ToolExecutionResult): {
+  kind: AiToolOutcomeKind
+  exitCode: number | null
+  timedOut: boolean
+  cancelled: boolean
+  truncated: boolean
+  resultUnknown: boolean
+  wrote: boolean
+  stdout: string
+  stderr: string
+} {
+  const outcome: ExecLikeOutcome = result.outcome ?? {}
+  const kind: AiToolOutcomeKind =
+    outcome.kind ??
+    (result.error
+      ? /取消/.test(result.error)
+        ? 'cancelled'
+        : 'error'
+      : 'success')
+  return {
+    kind,
+    exitCode: outcome.exitCode ?? null,
+    timedOut: outcome.timedOut === true || kind === 'timeout',
+    cancelled: outcome.cancelled === true || kind === 'cancelled',
+    truncated: outcome.truncated === true,
+    resultUnknown: outcome.resultUnknown === true || kind === 'connection_lost' || kind === 'unknown',
+    wrote: outcome.wrote === true || kind === 'written',
+    stdout: outcome.stdout ?? '',
+    stderr: outcome.stderr ?? ''
+  }
+}
+
+/** Bounds and redacts structured streams before they enter events/snapshots. */
+const MAX_STRUCTURED_STREAM_CHARS = 16_000
+function boundedRedactedStream(value: string): string | undefined {
+  if (!value) return undefined
+  return redactSensitive(value).slice(0, MAX_STRUCTURED_STREAM_CHARS)
+}
+
+function validateResolvedAttachments(
+  input: unknown,
+  sessionId: string
+): AiResolvedAttachment[] {
+  if (input === undefined || input === null) return []
+  if (!Array.isArray(input)) throw new Error('附件参数无效')
+  if (input.length > AI_ATTACHMENT_LIMITS.maxAttachments) {
+    throw new Error(`一次最多附加 ${AI_ATTACHMENT_LIMITS.maxAttachments} 个材料`)
+  }
+  const out: AiResolvedAttachment[] = []
+  const ids = new Set<string>()
+  for (const raw of input) {
+    if (!raw || typeof raw !== 'object') throw new Error('附件内容无效')
+    const item = raw as Record<string, unknown>
+    const kind = item.kind as AiAttachmentKind
+    if (!ATTACHMENT_KINDS.has(kind)) throw new Error('附件类型无效')
+    if (typeof item.id !== 'string' || !item.id.trim()) throw new Error('附件缺少标识')
+    if (ids.has(item.id)) throw new Error('附件标识重复')
+    ids.add(item.id)
+    if (item.sessionId !== sessionId) {
+      throw new Error('附件来源主机不属于本次目标会话')
+    }
+    if (typeof item.text !== 'string') throw new Error('附件内容无效')
+    if (item.text.length > AI_ATTACHMENT_LIMITS.maxCharsPerAttachment) {
+      throw new Error(
+        `单个附件正文不能超过 ${AI_ATTACHMENT_LIMITS.maxCharsPerAttachment} 字符，请缩小片段后重新附加`
+      )
+    }
+    out.push({
+      id: item.id,
+      kind,
+      sessionId,
+      hostName: typeof item.hostName === 'string' ? item.hostName.slice(0, 200) : '',
+      sourceLabel: typeof item.sourceLabel === 'string' ? item.sourceLabel.slice(0, 500) : '',
+      capturedAt:
+        typeof item.capturedAt === 'number' && Number.isFinite(item.capturedAt)
+          ? item.capturedAt
+          : Date.now(),
+      truncated: item.truncated === true,
+      redacted: item.redacted === true,
+      monitorStatus: typeof item.monitorStatus === 'string' ? item.monitorStatus : undefined,
+      page: typeof item.page === 'number' ? item.page : undefined,
+      totalPages: typeof item.totalPages === 'number' ? item.totalPages : undefined,
+      text: redactSensitive(item.text)
+    })
+  }
+  if (totalAttachmentUtf8Bytes(out) > AI_ATTACHMENT_LIMITS.maxTotalUtf8Bytes) {
+    throw new Error('附件正文总量超过 64 KiB，请减少或缩小附件后重试')
+  }
+  return out
 }
 
 export class AgentRunner extends EventEmitter {
@@ -485,7 +744,7 @@ export class AgentRunner extends EventEmitter {
     if (state !== 'disconnected') return
     for (const run of this.runs.values()) {
       if (run.sessionId === sessionId && run.status === 'running') {
-        this.abortRun(run, 'SSH 连接已断开，运行已中止')
+        this.abortRun(run, 'SSH 连接已断开，运行已中止', 'disconnected')
       }
     }
   }
@@ -525,13 +784,18 @@ export class AgentRunner extends EventEmitter {
       appendMessage: inj.appendMessage ?? prod?.appendMessage ?? (() => undefined),
       shouldSaveHistory: inj.shouldSaveHistory ?? prod?.shouldSaveHistory,
       conversationExists: inj.conversationExists ?? prod?.conversationExists,
+      getProviderContextLimit:
+        inj.getProviderContextLimit ?? prod?.getProviderContextLimit,
+      getSessionHost: inj.getSessionHost ?? prod?.getSessionHost,
       createFetch: inj.createFetch ?? prod?.createFetch,
       getMonitorSnapshot: inj.getMonitorSnapshot ?? prod?.getMonitorSnapshot,
       getSessionNetworkContext:
         inj.getSessionNetworkContext ?? prod?.getSessionNetworkContext,
       readWriteTarget: inj.readWriteTarget ?? prod?.readWriteTarget,
       translate: inj.translate ?? prod?.translate ?? ((message) => message),
-      getLanguage: inj.getLanguage ?? prod?.getLanguage ?? (() => 'zh')
+      getLanguage: inj.getLanguage ?? prod?.getLanguage ?? (() => 'zh'),
+      runTimeLimitMs: inj.runTimeLimitMs ?? prod?.runTimeLimitMs,
+      runRoundLimit: inj.runRoundLimit ?? prod?.runRoundLimit
     }
   }
 
@@ -572,6 +836,14 @@ export class AgentRunner extends EventEmitter {
     return count
   }
 
+  /** True when this host still has an unfinished run (including one being stopped). */
+  hasActiveRunForSession(sessionId: string): boolean {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId && run.status === 'running' && !run.finalized) return true
+    }
+    return false
+  }
+
   activeRunForSession(sessionId: string): AiRunSnapshot | null {
     for (const run of this.runs.values()) {
       // A cancelled run stops blocking the session immediately, even before its loop unwinds.
@@ -589,6 +861,24 @@ export class AgentRunner extends EventEmitter {
     const prompt = (input.prompt || '').trim()
     if (!prompt) throw new Error(this.tr('请输入要发送的内容'))
     if (prompt.length > 16_000) throw new Error(this.tr('输入内容过长'))
+    // Validate attachments and verification checks before creating any run/history.
+    const resolvedAttachments = validateResolvedAttachments(input.resolvedAttachments, input.sessionId)
+    if (resolvedAttachments.length > 0) {
+      let contextLimit: number | null = null
+      try {
+        contextLimit = deps.getProviderContextLimit?.(input.providerId) ?? null
+      } catch {
+        contextLimit = null
+      }
+      const attachmentChars = resolvedAttachments.reduce((sum, item) => sum + item.text.length, 0)
+      if (evaluateAttachmentContextBudget(contextLimit, prompt.length, attachmentChars).exceeded) {
+        throw new Error(this.tr(ATTACHMENT_BUDGET_ERROR))
+      }
+    }
+    const definitions = normalizeVerificationChecks(input.verificationChecks)
+    if (input.analyzeOnly === true && definitions.length > 0) {
+      throw new Error(this.tr('“只分析不执行”模式下不能配置需要执行命令的验收项'))
+    }
     if (this.activeRunForSession(input.sessionId)) {
       throw new Error(this.tr('该会话已有 Agent 运行中的任务，请等待完成或先停止'))
     }
@@ -629,8 +919,22 @@ export class AgentRunner extends EventEmitter {
         if (input.requireConversation && requestedConversationId) {
           throw new Error(this.tr('目标对话不存在或不属于当前主机，请重新选择'))
         }
-        conversationId = runId
+        // Keep the run in-memory only; never fall back to a fabricated conversation ID.
+        conversationId = ''
       }
+    }
+    const startedAt = Date.now()
+    const roundLimit =
+      typeof deps.runRoundLimit === 'number' && deps.runRoundLimit > 0
+        ? Math.floor(deps.runRoundLimit)
+        : MAX_STEPS
+    const timeLimitMs =
+      typeof deps.runTimeLimitMs === 'number' && deps.runTimeLimitMs > 0
+        ? Math.floor(deps.runTimeLimitMs)
+        : MAX_RUN_MS
+    const sourceCountMap = new Map<AiAttachmentKind, number>()
+    for (const a of resolvedAttachments) {
+      sourceCountMap.set(a.kind, (sourceCountMap.get(a.kind) ?? 0) + 1)
     }
     const run: ActiveRun = {
       runId,
@@ -639,6 +943,7 @@ export class AgentRunner extends EventEmitter {
       conversationId,
       persistHistory,
       prompt,
+      historyPrompt: prompt,
       analyzeOnly: input.analyzeOnly === true,
       terminalId: input.terminalId,
       controller: new AbortController(),
@@ -649,9 +954,48 @@ export class AgentRunner extends EventEmitter {
       pendingQuestion: null,
       cwd: '/',
       pagination: new Map(),
-      startedAt: Date.now(),
-      userMessageId: null
+      startedAt,
+      userMessageId: null,
+      verification: { definitions, results: [], changeGeneration: 0 },
+      attachments: resolvedAttachments,
+      attachmentSummaries: resolvedAttachments.map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        hostName: a.hostName,
+        sourceLabel: a.sourceLabel,
+        capturedAt: a.capturedAt,
+        charCount: a.text.length,
+        truncated: a.truncated,
+        redacted: a.redacted
+      })),
+      roundLimit,
+      timeLimitMs,
+      round: 0,
+      progress: {
+        revision: 0,
+        phase: 'preparing',
+        phaseStartedAt: startedAt,
+        round: 0,
+        toolCount: 0,
+        omittedMessages: 0,
+        lastActivityAt: startedAt
+      },
+      lastProgressKey: '',
+      finalized: false,
+      recordState: persistHistory ? 'saved' : 'history_off',
+      recordSaved: false,
+      recorder: new TaskRecorder({
+        startedAt,
+        roundLimit,
+        timeLimitMs,
+        sourceCounts: [...sourceCountMap.entries()].map(([kind, count]) => ({ kind, count }))
+      })
     }
+    run.historyPrompt =
+      prompt +
+      attachmentHistorySummary(
+        run.attachmentSummaries.map((item) => ({ ...item }))
+      )
     this.runs.set(runId, run)
     this.order.push(runId)
     while (this.order.length > MAX_RECENT_RUNS) {
@@ -663,20 +1007,12 @@ export class AgentRunner extends EventEmitter {
       }
     }
 
-    try {
-      deps
-        .getDb()
-        .prepare(
-          `INSERT INTO ai_runs (id, session_id, provider_id, status, prompt, started_at)
-           VALUES (?, ?, ?, 'running', ?, ?)`
-        )
-        .run(runId, run.sessionId, run.providerId, prompt, new Date(run.startedAt).toISOString())
-    } catch {
-      // Persistence is best-effort; the run still executes.
-    }
-    if (run.persistHistory) {
+    // History saving: open conversations/first user message are appended before the
+    // task row, and only when both the conversation and the user message were saved
+    // do we create a task record associated with them.
+    if (run.persistHistory && run.conversationId) {
       try {
-        const appended = deps.appendMessage(run.conversationId, 'user', prompt)
+        const appended = deps.appendMessage(run.conversationId, 'user', run.historyPrompt)
         if (appended && typeof appended === 'object' && typeof appended.id === 'number') {
           run.userMessageId = appended.id
         }
@@ -684,6 +1020,8 @@ export class AgentRunner extends EventEmitter {
         // History persistence is best-effort.
       }
     }
+    this.persistStart(run)
+    this.emitProgress(run, true)
 
     this.emitEvent({
       type: 'run_started',
@@ -748,26 +1086,39 @@ export class AgentRunner extends EventEmitter {
   cancel(runId: unknown): boolean {
     if (typeof runId !== 'string' || !runId.trim()) throw new Error(this.tr('无效的运行 ID'))
     const run = this.runs.get(runId.trim())
-    if (!run || run.status !== 'running') return false
-    this.abortRun(run, '用户已停止本次运行')
+    if (!run || run.status !== 'running' || run.finalized || run.stopReason) return false
+    this.abortRun(run, '用户已停止本次运行', 'user_stop')
     return true
   }
 
-  cancelAllForSession(sessionId: string): void {
+  cancelAllForSession(sessionId: string, stopReason: AiStopReason = 'session_deleted'): void {
     for (const run of this.runs.values()) {
-      if (run.sessionId === sessionId && run.status === 'running') {
-        this.abortRun(run, '会话已删除或断开')
+      if (run.sessionId === sessionId && run.status === 'running' && !run.finalized) {
+        this.abortRun(run, '会话已删除或断开', stopReason)
       }
     }
   }
 
-  /** Aborts a run and immediately releases any pending approval/question the loop is awaiting. */
-  private abortRun(run: ActiveRun, reason: string): void {
-    run.error = reason
+  /**
+   * Aborts a run and immediately releases any pending approval/question the loop is awaiting.
+   * The first effective stop reason is locked before any waiter is woken.
+   */
+  private abortRun(run: ActiveRun, reason: string, stopReason: AiStopReason): void {
+    if (run.finalized) return
+    if (!run.stopReason) run.stopReason = stopReason
+    if (!run.error) run.error = reason
+    if (run.status === 'running' && !run.controller.signal.aborted) {
+      run.progress.phase = 'stopping'
+      run.progress.phaseStartedAt = Date.now()
+      delete run.progress.checkIndex
+      delete run.progress.checkCount
+      this.emitProgress(run, true)
+    }
     run.controller.abort()
     if (run.pendingApproval) {
       const pending = this.approvals.get(run.pendingApproval.requestId)
       if (pending) {
+        pending.cancelledBySystem = true
         this.approvals.delete(run.pendingApproval.requestId)
         pending.resolve('rejected')
       }
@@ -775,6 +1126,7 @@ export class AgentRunner extends EventEmitter {
     if (run.pendingQuestion) {
       const pending = this.questions.get(run.pendingQuestion.requestId)
       if (pending) {
+        pending.cancelledBySystem = true
         this.questions.delete(run.pendingQuestion.requestId)
         pending.resolve('')
       }
@@ -783,16 +1135,232 @@ export class AgentRunner extends EventEmitter {
 
   dispose(): void {
     for (const run of this.runs.values()) {
-      if (run.status === 'running') {
-        run.error = '应用退出，运行已中断'
+      if (run.status === 'running' && !run.finalized) {
+        run.stopReason = run.stopReason ?? 'app_restart'
+        run.error = run.error ?? '应用退出，运行已中断'
         run.controller.abort()
+        this.setRunStatus(run, 'interrupted', '应用退出，运行已中断', 'app_restart')
       }
     }
-    for (const pending of this.approvals.values()) pending.resolve('rejected')
+    for (const pending of this.approvals.values()) {
+      pending.cancelledBySystem = true
+      pending.resolve('rejected')
+    }
     this.approvals.clear()
-    for (const pending of this.questions.values()) pending.resolve('')
+    for (const pending of this.questions.values()) {
+      pending.cancelledBySystem = true
+      pending.resolve('')
+    }
     this.questions.clear()
     this.unboundPool()
+  }
+
+  private currentConnectionId(run: ActiveRun): number | null {
+    try {
+      return this.resolveDeps().pool.connectionId(run.sessionId)
+    } catch {
+      return null
+    }
+  }
+
+  private currentHost(run: ActiveRun): string | null {
+    try {
+      const deps = this.resolveDeps()
+      if (deps.getSessionHost) return deps.getSessionHost(run.sessionId)
+      return deps.getSessionNetworkContext?.(run.sessionId)?.host ?? null
+    } catch {
+      return null
+    }
+  }
+
+  private computeVerification(run: ActiveRun): AiTaskVerification {
+    if (run.frozenVerification) return run.frozenVerification
+    return computeVerificationState(
+      run.verification.definitions,
+      run.verification.results,
+      run.verification.changeGeneration,
+      this.currentConnectionId(run),
+      this.currentHost(run)
+    )
+  }
+
+  private emitVerification(run: ActiveRun): AiTaskVerification {
+    const verification = this.computeVerification(run)
+    if (!run.finalized) {
+      this.emitEvent({ type: 'verification_update', runId: run.runId, verification })
+    }
+    return verification
+  }
+
+  private buildProgress(run: ActiveRun): AiRunProgress {
+    const now = run.status === 'running' ? Date.now() : (run.endedAt ?? Date.now())
+    const elapsed = Math.max(0, now - run.startedAt)
+    const remainingMs = Math.max(0, run.timeLimitMs - elapsed)
+    const p = run.progress
+    return {
+      runId: run.runId,
+      revision: p.revision,
+      phase: p.phase,
+      phaseStartedAt: p.phaseStartedAt,
+      round: p.round,
+      roundLimit: run.roundLimit,
+      remainingMs,
+      timeLimitMs: run.timeLimitMs,
+      toolCount: p.toolCount,
+      omittedMessages: p.omittedMessages,
+      ...(p.checkIndex !== undefined ? { checkIndex: p.checkIndex } : {}),
+      ...(p.checkCount !== undefined ? { checkCount: p.checkCount } : {}),
+      ...(run.stopReason ? { stopReason: run.stopReason } : {}),
+      lastActivityAt: p.lastActivityAt,
+      recordState: run.recordState
+    }
+  }
+
+  private progressKey(run: ActiveRun): string {
+    const p = run.progress
+    return `${p.phase}|${p.round}|${p.toolCount}|${p.omittedMessages}|${p.checkIndex ?? ''}|${
+      p.checkCount ?? ''
+    }|${run.stopReason ?? ''}|${run.recordState}`
+  }
+
+  /** Emits run_progress only when a phase or key number changed (never every second). */
+  private emitProgress(run: ActiveRun, force = false): void {
+    const key = this.progressKey(run)
+    if (!force && key === run.lastProgressKey) return
+    run.lastProgressKey = key
+    run.progress.revision += 1
+    run.progress.lastActivityAt = Date.now()
+    this.emitEvent({ type: 'run_progress', runId: run.runId, progress: this.buildProgress(run) })
+  }
+
+  private setPhase(
+    run: ActiveRun,
+    phase: AiRunPhase,
+    extra?: { checkIndex?: number; checkCount?: number }
+  ): void {
+    if (run.finalized) return
+    if (run.controller.signal.aborted && phase !== 'stopping' && phase !== 'finished') return
+    if (run.progress.phase !== phase) {
+      run.progress.phase = phase
+      run.progress.phaseStartedAt = Date.now()
+    }
+    if (extra) {
+      if (extra.checkIndex !== undefined) run.progress.checkIndex = extra.checkIndex
+      if (extra.checkCount !== undefined) run.progress.checkCount = extra.checkCount
+    } else if (phase !== 'verifying') {
+      delete run.progress.checkIndex
+      delete run.progress.checkCount
+    }
+    this.emitProgress(run)
+  }
+
+  private persistStart(run: ActiveRun): void {
+    if (!run.persistHistory) {
+      run.recordState = 'history_off'
+      run.recordSaved = false
+      return
+    }
+    if (!run.conversationId || run.userMessageId == null) {
+      run.recordState = 'not_saved'
+      run.recordSaved = false
+      return
+    }
+    try {
+      this.resolveDeps()
+        .getDb()
+        .prepare(
+          `INSERT INTO ai_runs
+             (id, session_id, provider_id, status, prompt, error, started_at, ended_at,
+              conversation_id, user_message_id, verification_status, stop_reason, task_summary_json)
+           VALUES (?, ?, ?, 'running', '', NULL, ?, NULL, ?, ?, NULL, NULL, NULL)`
+        )
+        .run(
+          run.runId,
+          run.sessionId,
+          run.providerId,
+          new Date(run.startedAt).toISOString(),
+          run.conversationId,
+          run.userMessageId
+        )
+      run.recordSaved = true
+      run.recordState = 'saved'
+    } catch {
+      run.recordSaved = false
+      run.recordState = 'not_saved'
+    }
+  }
+
+  private persistSummary(run: ActiveRun): void {
+    if (!run.recordSaved || run.finalized) return
+    try {
+      const { json } = run.recorder.finalize({ stopReason: run.stopReason })
+      this.resolveDeps()
+        .getDb()
+        .prepare('UPDATE ai_runs SET task_summary_json = ? WHERE id = ?')
+        .run(json, run.runId)
+    } catch {
+      run.recordIncomplete = true
+      if (run.recordState === 'saved') run.recordState = 'incomplete'
+    }
+    this.emitProgress(run)
+  }
+
+  private persistTerminal(run: ActiveRun, status: AiRunStatus, verification: AiTaskVerification): void {
+    if (!run.persistHistory) {
+      run.recordState = 'history_off'
+      return
+    }
+    const endedAt = run.endedAt ?? Date.now()
+    const durationMs = Math.max(0, endedAt - run.startedAt)
+    const { json } = run.recorder.finalize({
+      stopReason: run.stopReason,
+      durationMs,
+      incomplete: run.recordIncomplete === true
+    })
+    if (!run.recordSaved) {
+      if (run.recordState !== 'incomplete') run.recordState = 'not_saved'
+      return
+    }
+    try {
+      this.resolveDeps()
+        .getDb()
+        .prepare(
+          `UPDATE ai_runs
+           SET status = ?, error = ?, ended_at = ?, stop_reason = ?, verification_status = ?, task_summary_json = ?
+           WHERE id = ?`
+        )
+        .run(
+          status,
+          runErrorCode(status, run.stopReason),
+          new Date(endedAt).toISOString(),
+          run.stopReason ?? null,
+          verificationStatusOf(verification),
+          json,
+          run.runId
+        )
+    } catch {
+      run.recordIncomplete = true
+      run.recordState = 'incomplete'
+    }
+  }
+
+  private recordToolEvent(run: ActiveRun, info: AiToolCallInfo): void {
+    run.recorder.setToolCount(run.calls.length)
+    run.recorder.addTool(
+      {
+        name: info.name,
+        risk: info.risk,
+        approval: info.approval ?? undefined,
+        outcome: info.outcome,
+        wrote: info.wrote,
+        exitCode: info.exitCode,
+        truncated: info.truncated,
+        resultUnknown: info.resultUnknown,
+        rejected: info.status === 'rejected'
+      },
+      info.endedAt ?? Date.now()
+    )
+    this.persistSummary(run)
   }
 
   private snapshot(run: ActiveRun): AiRunSnapshot {
@@ -810,7 +1378,12 @@ export class AgentRunner extends EventEmitter {
       pendingQuestion: run.pendingQuestion,
       startedAt: run.startedAt,
       endedAt: run.endedAt,
-      userMessageId: run.userMessageId ?? null
+      userMessageId: run.userMessageId ?? null,
+      verification: this.computeVerification(run),
+      progress: this.buildProgress(run),
+      ...(run.stopReason ? { stopReason: run.stopReason } : {}),
+      recordState: run.recordState,
+      attachments: run.attachmentSummaries.map((item) => ({ ...item }))
     }
   }
 
@@ -823,7 +1396,7 @@ export class AgentRunner extends EventEmitter {
     toolName: string,
     command: string,
     risk: AiRiskLevel,
-    approval: AiApprovalDecision | 'rejected',
+    approval: AiApprovalDecision | 'rejected' | 'cancelled',
     summary: string
   ): void {
     try {
@@ -848,7 +1421,21 @@ export class AgentRunner extends EventEmitter {
     }
   }
 
-  private setRunStatus(run: ActiveRun, status: AiRunStatus, error?: string): void {
+  private setRunStatus(
+    run: ActiveRun,
+    status: AiRunStatus,
+    error?: string,
+    stopReason?: AiStopReason
+  ): void {
+    // Terminal status is published at most once per run.
+    if (run.finalized) return
+    run.finalized = true
+    if (stopReason && !run.stopReason) run.stopReason = stopReason
+    if (!run.stopReason) {
+      if (status === 'cancelled') run.stopReason = 'user_stop'
+      else if (status === 'max_steps') run.stopReason = 'round_limit'
+      else if (status === 'interrupted') run.stopReason = 'app_restart'
+    }
     run.status = status
     run.error = error ?? run.error
     run.endedAt = Date.now()
@@ -858,12 +1445,14 @@ export class AgentRunner extends EventEmitter {
     }
     for (const pending of [...this.approvals.values()]) {
       if (pending.request.runId === run.runId) {
+        pending.cancelledBySystem = true
         this.approvals.delete(pending.request.requestId)
         pending.resolve('rejected')
       }
     }
     for (const pending of [...this.questions.values()]) {
       if (pending.request.runId === run.runId) {
+        pending.cancelledBySystem = true
         this.questions.delete(pending.request.requestId)
         pending.resolve('')
       }
@@ -871,29 +1460,39 @@ export class AgentRunner extends EventEmitter {
     run.pendingApproval = null
     run.pendingQuestion = null
 
-    try {
-      this.resolveDeps()
-        .getDb()
-        .prepare('UPDATE ai_runs SET status = ?, error = ?, ended_at = ? WHERE id = ?')
-        .run(status, run.error ?? null, new Date(run.endedAt).toISOString(), run.runId)
-    } catch {
-      // Ignore persistence failures.
-    }
+    // Freeze the acceptance conclusion at finish time so later reconnects
+    // (or getRun/listRuns) cannot rewrite what was true when the run ended.
+    const verification = this.computeVerification(run)
+    run.frozenVerification = verification
+    run.progress.phase = 'finished'
+    run.progress.phaseStartedAt = run.endedAt
+    delete run.progress.checkIndex
+    delete run.progress.checkCount
+    run.recorder.setVerification(verification, run.endedAt)
+    this.persistTerminal(run, status, verification)
+    this.emitProgress(run, true)
+    this.emitEvent({ type: 'verification_update', runId: run.runId, verification })
     this.emitEvent({
       type: 'run_finished',
       runId: run.runId,
       status,
       error: run.error ? this.tr(run.error) : run.error,
-      conversationId: run.conversationId || undefined
+      conversationId: run.conversationId || undefined,
+      verification,
+      ...(run.stopReason ? { stopReason: run.stopReason } : {}),
+      progress: this.buildProgress(run),
+      recordState: run.recordState
     })
   }
 
   private async executeRun(run: ActiveRun): Promise<void> {
     const signal = run.controller.signal
+    const releaseConnection = this.resolveDeps().pool.retainConnected?.(run.sessionId)
     run.timer = setTimeout(() => {
-      run.error = '运行超过 5 分钟上限，已自动停止'
-      run.controller.abort()
-    }, MAX_RUN_MS)
+      // Use the same termination entry as manual stop/disconnect so pending
+      // approvals and questions are released immediately.
+      this.abortRun(run, '运行超过 5 分钟上限，已自动停止', 'time_limit')
+    }, run.timeLimitMs)
 
     try {
       const deps = this.resolveDeps()
@@ -907,31 +1506,49 @@ export class AgentRunner extends EventEmitter {
       } catch {
         // Network context is best-effort and must never break a run.
       }
+      systemPrompt = `${systemPrompt}\n\n${buildVerificationInstruction(run, language)}`
+      const attachmentBlock = formatAttachmentPromptBlock(
+        run.attachments.map((a) => ({ ...a, text: redactSensitive(a.text) }))
+      )
+      const userContent = [redactSensitive(run.prompt), attachmentBlock]
+        .filter((part) => part.trim().length > 0)
+        .join('\n\n')
+      // Attachment bodies are only needed to build the first user message; release them
+      // from runner memory once built (source summaries remain on the snapshot).
+      run.attachments = []
       const messages: ChatMessage[] = [
         { role: 'system', content: systemPrompt },
         ...this.loadHistoryMessages(run),
-        { role: 'user', content: redactSensitive(run.prompt) }
+        { role: 'user', content: userContent }
       ]
       // In analyze-only mode tools stay visible so the model can still read context,
       // while mutating tools are rejected by the local policy gate.
       const toolsForModel: ChatFunctionDef[] = record.supportsTools ? TOOL_DEFINITIONS : []
 
-      let step = 0
-      while (step < MAX_STEPS) {
+      while (run.round < run.roundLimit) {
         if (signal.aborted) {
           this.setRunStatus(run, 'cancelled', run.error || '已取消')
           return
         }
-        step += 1
 
         const assistantText = { value: '' }
         const reasoningText = { value: '' }
-        const contextMessages = compressContextMessages(
+        const compressed = compressContextMessagesDetailed(
           messages,
           record.contextLimit,
           run.prompt,
           run.steps
         )
+        if (compressed.omitted !== run.progress.omittedMessages) {
+          run.progress.omittedMessages = compressed.omitted
+          run.recorder.setOmittedMessages(compressed.omitted)
+        }
+        const contextMessages = compressed.messages
+        // A round is counted when the main process actually enters a model request.
+        run.round += 1
+        run.progress.round = run.round
+        run.recorder.setRounds(run.round)
+        this.setPhase(run, 'waiting_model')
         const result = await deps.chatCompletion({
           baseUrl: record.baseUrl,
           apiKey,
@@ -947,10 +1564,12 @@ export class AgentRunner extends EventEmitter {
             : undefined,
           onDelta: (text) => {
             assistantText.value += text
+            if (run.progress.phase === 'waiting_model') this.setPhase(run, 'receiving')
             this.emitEvent({ type: 'assistant_delta', runId: run.runId, text })
           },
           onReasoningDelta: (text) => {
             reasoningText.value += text
+            if (run.progress.phase === 'waiting_model') this.setPhase(run, 'receiving')
             this.emitEvent({
               type: 'assistant_reasoning_delta',
               runId: run.runId,
@@ -988,6 +1607,11 @@ export class AgentRunner extends EventEmitter {
         })
 
         if (finalAnswer) {
+          await this.ensureVerificationAtEnd(run)
+          if (signal.aborted) {
+            this.setRunStatus(run, 'cancelled', run.error || '已取消')
+            return
+          }
           this.setRunStatus(run, 'completed')
           return
         }
@@ -1013,7 +1637,12 @@ export class AgentRunner extends EventEmitter {
           })
         }
       }
-      this.setRunStatus(run, 'max_steps', `已达到最大步数上限（${MAX_STEPS} 步）`)
+      this.setRunStatus(
+        run,
+        'max_steps',
+        `已达到最大步数上限（${run.roundLimit} 步）`,
+        'round_limit'
+      )
     } catch (err) {
       if (signal.aborted) {
         this.setRunStatus(run, 'cancelled', run.error || '已取消')
@@ -1021,6 +1650,8 @@ export class AgentRunner extends EventEmitter {
         const message = err instanceof Error ? err.message : String(err)
         this.setRunStatus(run, 'failed', message)
       }
+    } finally {
+      releaseConnection?.()
     }
   }
 
@@ -1030,10 +1661,15 @@ export class AgentRunner extends EventEmitter {
     try {
       const all = this.resolveDeps().listConversationMessages(run.conversationId)
       const recent = all.slice(-(MAX_HISTORY_TURNS * 2 + 1))
-      // Drop the trailing user message matching this run's prompt (already appended by caller).
+      // Drop the trailing user message matching this run's persisted prompt (already appended by caller).
       if (recent.length > 0) {
         const last = recent[recent.length - 1]
-        if (last.role === 'user' && last.content === run.prompt.trim()) recent.pop()
+        if (
+          last.role === 'user' &&
+          (last.content === run.historyPrompt.trim() || last.content === run.prompt.trim())
+        ) {
+          recent.pop()
+        }
       }
       const out: ChatMessage[] = []
       for (const m of recent) {
@@ -1066,6 +1702,207 @@ export class AgentRunner extends EventEmitter {
       // History persistence is best-effort.
     }
     return null
+  }
+
+  private async executeVerificationCheck(
+    run: ActiveRun,
+    def: AiVerificationCheckDefinition
+  ): Promise<AiVerificationCheckResult> {
+    const deps = this.resolveDeps()
+    const executedAt = Date.now()
+    const connectionId = this.currentConnectionId(run)
+    const host = this.currentHost(run)
+    const changeGeneration = run.verification.changeGeneration
+    const checkIndexRaw = run.verification.definitions.findIndex((d) => d.id === def.id)
+    const checkIndex = checkIndexRaw >= 0 ? checkIndexRaw + 1 : 1
+    const checkCount = run.verification.definitions.length
+    if (!run.controller.signal.aborted && !run.analyzeOnly) {
+      this.setPhase(run, 'verifying', { checkIndex, checkCount })
+    }
+    const record = (result: AiVerificationCheckResult): AiVerificationCheckResult => {
+      run.verification.results.push(result)
+      run.recorder.addCheck(result, checkIndex, Date.now())
+      this.emitVerification(run)
+      this.audit(
+        run,
+        'verify_check',
+        def.command,
+        'low',
+        'auto',
+        `${def.id}: ${result.status}${result.reason ? ` ${result.reason}` : ''}`
+      )
+      this.persistSummary(run)
+      return result
+    }
+    const unverified = (
+      reason: string,
+      extra?: Partial<Parameters<typeof evaluateVerificationCheck>[1]>
+    ): AiVerificationCheckResult => {
+      const result = evaluateVerificationCheck(def, {
+        outcome: 'error',
+        exitCode: null,
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+        resultUnknown: false,
+        stdout: '',
+        stderr: '',
+        connectionId,
+        host,
+        changeGeneration,
+        executedAt,
+        ...extra
+      })
+      result.status = 'unverified'
+      result.reason = reason
+      return record(result)
+    }
+    if (run.controller.signal.aborted) {
+      return unverified('运行已取消，未执行验收检查', { outcome: 'cancelled', cancelled: true })
+    }
+    if (run.analyzeOnly) {
+      return unverified('“只分析不执行”模式下禁止执行验收检查')
+    }
+    const risk = assessCommandRisk(def.command, def.cwd)
+    if (risk.risk !== 'low') {
+      return unverified(`验收检查命令不符合本地低风险只读规则，未执行：${risk.reason}`)
+    }
+    if (connectionId === null) {
+      return unverified('SSH 连接已断开，无法执行验收检查', { connectionId: null })
+    }
+    try {
+      const toolResult = await deps.executeTool(
+        'exec_command',
+        JSON.stringify({ command: def.command, cwd: def.cwd }),
+        {
+          sessionId: run.sessionId,
+          terminalId: run.terminalId,
+          analyzeOnly: false,
+          runId: run.runId,
+          signal: run.controller.signal,
+          expectedConnectionId: connectionId,
+          onPlanUpdate: () => undefined,
+          askUser: async () => '',
+          getCwd: () => def.cwd,
+          setCwd: () => undefined,
+          pagination: run.pagination,
+          getMonitorSnapshot: deps.getMonitorSnapshot,
+          getNetworkContext: deps.getSessionNetworkContext,
+          getLanguage: deps.getLanguage
+        }
+      )
+      const outcome = deriveOutcomeFromResult(toolResult)
+      const evaluated = evaluateVerificationCheck(def, {
+        outcome: outcome.kind,
+        exitCode: outcome.exitCode,
+        timedOut: outcome.timedOut,
+        cancelled: outcome.cancelled,
+        truncated: outcome.truncated,
+        resultUnknown: outcome.resultUnknown,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+        connectionId,
+        host,
+        changeGeneration,
+        executedAt
+      })
+      return record(evaluated)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return unverified(`验收检查执行异常：${message}`)
+    }
+  }
+
+  /** Tool-facing verify_check(check_id): only runs user-confirmed definitions. */
+  private async runVerificationCheckTool(
+    run: ActiveRun,
+    checkId: string
+  ): Promise<ToolExecutionResult> {
+    const def = findConfirmedCheck(run.verification.definitions, checkId)
+    if (!def) {
+      return {
+        output: '',
+        error: '未知或未用户确认的验收检查 ID，只能使用运行前已确认的检查 ID',
+        outcome: { kind: 'error' }
+      }
+    }
+    if (run.analyzeOnly) {
+      return {
+        output: '',
+        error: '“只分析不执行”模式下禁止执行验收检查',
+        outcome: { kind: 'error' }
+      }
+    }
+    const result = await this.executeVerificationCheck(run, def)
+    const label =
+      result.status === 'passed' ? '已通过' : result.status === 'failed' ? '未通过' : '未验证'
+    const lines = [
+      `验收检查 ${def.id}：${label}`,
+      `命令：${def.command}`,
+      `执行目录：${def.cwd}`,
+      `预期退出码：${def.expectedExitCode}，实际退出码：${result.exitCode ?? '未知'}`
+    ]
+    if (def.expectedOutputContains !== undefined) {
+      lines.push(`字面输出条件：${JSON.stringify(def.expectedOutputContains)}`)
+    }
+    if (result.truncated) lines.push('输出已截断')
+    if (result.exitCodeOnly) lines.push('仅验证了退出码，不代表整体健康或所有业务目标')
+    if (result.reason) lines.push(`判定：${result.reason}`)
+    const outcomeKind: AiToolOutcomeKind =
+      result.status === 'passed'
+        ? 'success'
+        : result.status === 'failed'
+          ? 'non_zero_exit'
+          : result.cancelled
+            ? 'cancelled'
+            : result.timedOut
+              ? 'timeout'
+              : 'unknown'
+    const suggestion =
+      result.status === 'failed'
+        ? '验收项未通过：按实际退出码/输出修复后重新运行 verify_check；不要把未通过说成成功。'
+        : result.status === 'unverified'
+          ? '验收项未得出结果：检查 SSH 连接、超时或输出条件后重试只读检查。'
+          : undefined
+    return {
+      output: lines.join('\n'),
+      suggestion,
+      outcome: {
+        kind: outcomeKind,
+        exitCode: result.exitCode,
+        timedOut: result.timedOut,
+        cancelled: result.cancelled,
+        truncated: result.truncated,
+        resultUnknown: result.status === 'unverified' && !result.cancelled && !result.timedOut
+      }
+    }
+  }
+
+  private async runChecksAfterChange(run: ActiveRun): Promise<void> {
+    if (run.verification.definitions.length === 0) return
+    if (run.controller.signal.aborted || run.analyzeOnly) return
+    for (const def of run.verification.definitions) {
+      if (run.controller.signal.aborted) return
+      await this.executeVerificationCheck(run, def)
+    }
+  }
+
+  private async ensureVerificationAtEnd(run: ActiveRun): Promise<void> {
+    if (run.verification.definitions.length === 0) return
+    if (run.controller.signal.aborted || run.analyzeOnly) return
+    const current = this.currentConnectionId(run)
+    const currentHost = this.currentHost(run)
+    for (const def of run.verification.definitions) {
+      if (run.controller.signal.aborted) return
+      const latest = [...run.verification.results]
+        .reverse()
+        .find((r) => r.checkId === def.id)
+      if (latest && staleReasonForResult(latest, run.verification.changeGeneration, current, currentHost) === null) {
+        continue
+      }
+      await this.executeVerificationCheck(run, def)
+    }
+    this.emitVerification(run)
   }
 
   private buildApprovalSummary(
@@ -1130,11 +1967,22 @@ export class AgentRunner extends EventEmitter {
       startedAt: Date.now()
     }
     run.calls.push(info)
+    run.recorder.setToolCount(run.calls.length)
     this.emitEvent({ type: 'tool_call', runId: run.runId, call: { ...info } })
 
     const patch = (p: Partial<AiToolCallInfo>): void => {
       Object.assign(info, p)
       this.emitEvent({ type: 'tool_update', runId: run.runId, call: { ...info } })
+    }
+    let recorded = false
+    const recordOutcome = (): void => {
+      if (recorded) return
+      recorded = true
+      this.recordToolEvent(run, info)
+    }
+    if (!run.controller.signal.aborted) {
+      run.progress.toolCount = run.calls.length
+      this.setPhase(run, 'tool')
     }
 
     const def = getToolDefinition(call.name)
@@ -1142,6 +1990,7 @@ export class AgentRunner extends EventEmitter {
       const error = `未知工具：${call.name}`
       patch({
         status: 'failed',
+        outcome: 'error',
         error,
         suggestion: '只使用工具列表中已定义的名称，不要编造工具。',
         endedAt: Date.now()
@@ -1154,11 +2003,13 @@ export class AgentRunner extends EventEmitter {
         'rejected',
         `未知工具：${call.name}`
       )
+      recordOutcome()
       return `错误：未知工具 "${call.name}"，已拒绝执行。`
     }
     if (parseError) {
       patch({
         status: 'failed',
+        outcome: 'error',
         error: parseError,
         suggestion: '确保 arguments 是完整合法的 JSON 对象后重试。',
         endedAt: Date.now()
@@ -1171,6 +2022,7 @@ export class AgentRunner extends EventEmitter {
         'auto',
         parseError
       )
+      recordOutcome()
       return `错误：${parseError}`
     }
 
@@ -1195,7 +2047,7 @@ export class AgentRunner extends EventEmitter {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      patch({ status: 'failed', error: this.tr(message), endedAt: Date.now() })
+      patch({ status: 'failed', outcome: 'error', error: this.tr(message), endedAt: Date.now() })
       this.audit(
         run,
         call.name,
@@ -1204,6 +2056,7 @@ export class AgentRunner extends EventEmitter {
         'rejected',
         `错误：${message}`
       )
+      recordOutcome()
       return `工具执行失败：${message}`
     }
 
@@ -1240,12 +2093,14 @@ export class AgentRunner extends EventEmitter {
     if (run.analyzeOnly && !analyzeOnlyAllowed) {
       patch({
         status: 'rejected',
+        outcome: 'error',
         approval: 'policy',
         error: '“只分析不执行”模式已关闭工具执行',
         suggestion: '关闭“只分析不执行”开关后再重试，或只基于只读信息回答。',
         endedAt: Date.now()
       })
       this.audit(run, call.name, auditCommand, merged.risk, 'policy', '只分析不执行模式拒绝')
+      recordOutcome()
       return '该工具已被“只分析不执行”模式关闭，请只根据已有信息分析。'
     }
 
@@ -1257,11 +2112,14 @@ export class AgentRunner extends EventEmitter {
         const error = 'SSH 连接已断开，请先重新连接会话'
         patch({
           status: 'failed',
+          outcome: 'connection_lost',
+          resultUnknown: true,
           error: this.tr(error),
           suggestion: this.tr('SSH 连接已断开，请让用户重新连接会话后再试；不要自动重试有副作用的操作。'),
           endedAt: Date.now()
         })
         this.audit(run, call.name, auditCommand, merged.risk, 'policy', error)
+        recordOutcome()
         return `工具执行失败：${error}\n修复建议：SSH 连接已断开，请让用户重新连接会话后再试；不要自动重试有副作用的操作。`
       }
       connectionId = currentId
@@ -1333,35 +2191,53 @@ export class AgentRunner extends EventEmitter {
         createdAt: Date.now()
       }
       run.pendingApproval = request
+      this.setPhase(run, 'awaiting_approval')
       this.emitEvent({ type: 'approval_request', runId: run.runId, request })
       const { promise, resolve } = Promise.withResolvers<'approved' | 'rejected'>()
-      this.approvals.set(request.requestId, { request, resolve })
+      const pendingEntry: PendingApproval = { request, resolve }
+      this.approvals.set(request.requestId, pendingEntry)
       const decision = await promise
       run.pendingApproval = null
+      const systemCancelled =
+        pendingEntry.cancelledBySystem === true || run.controller.signal.aborted
       this.emitEvent({
         type: 'approval_resolved',
         runId: run.runId,
         requestId: request.requestId,
-        decision
+        decision,
+        ...(systemCancelled ? { cancelled: true } : {})
       })
-      if (decision !== 'approved' || run.controller.signal.aborted) {
-        approvalDecision = 'rejected'
+      if (systemCancelled) {
+        // System termination (stop/timeout/disconnect) is never recorded as a user rejection.
+        approvalDecision = 'cancelled'
         patch({
-          status: decision === 'approved' ? 'cancelled' : 'rejected',
-          approval: decision,
-          error: decision === 'approved' ? '运行已取消' : '用户拒绝了该操作',
+          status: 'cancelled',
+          outcome: 'cancelled',
+          cancelled: true,
+          approval: 'cancelled',
+          error: run.error ? this.tr(run.error) : this.tr('运行已停止'),
           endedAt: Date.now()
         })
-        this.audit(
-          run,
-          call.name,
-          auditCommand,
-          merged.risk,
-          'rejected',
-          decision === 'approved' ? '运行已取消' : '用户拒绝审批'
-        )
+        this.audit(run, call.name, auditCommand, merged.risk, 'cancelled', '系统终止，工具调用未执行')
+        run.recorder.addApproval(call.name, 'cancelled')
+        recordOutcome()
+        return '运行已停止，该工具调用未执行。'
+      }
+      if (decision !== 'approved') {
+        approvalDecision = 'rejected'
+        patch({
+          status: 'rejected',
+          approval: 'rejected',
+          error: '用户拒绝了该操作',
+          endedAt: Date.now()
+        })
+        this.audit(run, call.name, auditCommand, merged.risk, 'rejected', '用户拒绝审批')
+        run.recorder.addApproval(call.name, 'rejected')
+        recordOutcome()
         return '用户拒绝了该工具调用，未执行。'
       }
+      run.recorder.addApproval(call.name, 'approved')
+      this.setPhase(run, 'tool')
 
       // Re-check the connection generation after approval, before execution.
       if (needsRemote) {
@@ -1370,11 +2246,14 @@ export class AgentRunner extends EventEmitter {
           const error = 'SSH 连接状态已变更，已取消执行已审批操作'
           patch({
             status: 'cancelled',
+            outcome: 'cancelled',
+            cancelled: true,
             approval: 'approved',
             error: this.tr(error),
             endedAt: Date.now()
           })
           this.audit(run, call.name, auditCommand, merged.risk, 'approved', `取消执行：${error}`)
+          recordOutcome()
           return `工具执行失败：${error}`
         }
       }
@@ -1395,8 +2274,16 @@ export class AgentRunner extends EventEmitter {
           const reason = this.tr(
             verdict.reason || '审批已失效：远端文件在审批期间已变化，已取消写入'
           )
-          patch({ status: 'cancelled', approval: 'approved', error: reason, endedAt: Date.now() })
+          patch({
+            status: 'cancelled',
+            outcome: 'cancelled',
+            cancelled: true,
+            approval: 'approved',
+            error: reason,
+            endedAt: Date.now()
+          })
           this.audit(run, call.name, auditCommand, merged.risk, 'approved', `取消执行：${reason}`)
+          recordOutcome()
           return `工具执行失败：${reason}`
         }
       }
@@ -1429,17 +2316,23 @@ export class AgentRunner extends EventEmitter {
             createdAt: Date.now()
           }
           run.pendingQuestion = request
+          this.setPhase(run, 'awaiting_question')
           this.emitEvent({ type: 'question_request', runId: run.runId, request })
           const { promise, resolve } = Promise.withResolvers<string>()
-          this.questions.set(request.requestId, { request, resolve })
+          const pendingEntry: PendingQuestion = { request, resolve }
+          this.questions.set(request.requestId, pendingEntry)
           const answer = await promise
           run.pendingQuestion = null
+          const systemCancelled =
+            pendingEntry.cancelledBySystem === true || run.controller.signal.aborted
           this.emitEvent({
             type: 'question_resolved',
             runId: run.runId,
-            requestId: request.requestId
+            requestId: request.requestId,
+            ...(systemCancelled ? { cancelled: true } : {})
           })
-          return answer
+          if (!systemCancelled) this.setPhase(run, 'tool')
+          return systemCancelled ? '' : answer
         },
         getCwd: () => run.cwd,
         setCwd: (cwd) => {
@@ -1450,32 +2343,34 @@ export class AgentRunner extends EventEmitter {
           call.name === 'write_file' && writeBaseline ? writeBaseline : undefined,
         getMonitorSnapshot: deps.getMonitorSnapshot,
         getNetworkContext: deps.getSessionNetworkContext,
-        getLanguage: deps.getLanguage
+        getLanguage: deps.getLanguage,
+        runVerificationCheck: (checkId) => this.runVerificationCheckTool(run, checkId)
       })
 
-      if (result.error) {
-        patch({
-          status: result.error.includes('取消') ? 'cancelled' : 'failed',
-          error: this.tr(result.error),
-          suggestion: result.suggestion ? this.tr(result.suggestion) : undefined,
-          output: result.output || undefined,
-          endedAt: Date.now()
-        })
-        this.audit(
-          run,
-          call.name,
-          auditCommand,
-          merged.risk,
-          approvalDecision,
-          `错误：${result.error}`
-        )
-        const suffix = result.suggestion ? `\n修复建议：${result.suggestion}` : ''
-        return `工具执行失败：${result.error}${suffix}`
-      }
-
+      const outcome = deriveOutcomeFromResult(result)
+      const kind = outcome.kind
+      const failedStatus =
+        result.error !== undefined ||
+        kind === 'timeout' ||
+        kind === 'connection_lost' ||
+        kind === 'unknown' ||
+        kind === 'error'
+      const callStatus: AiToolCallInfo['status'] =
+        kind === 'cancelled' ? 'cancelled' : failedStatus ? 'failed' : 'completed'
       patch({
-        status: 'completed',
-        output: result.output.slice(0, 20_000),
+        status: callStatus,
+        outcome: kind,
+        exitCode: outcome.exitCode,
+        timedOut: outcome.timedOut,
+        cancelled: outcome.cancelled,
+        truncated: outcome.truncated,
+        resultUnknown: outcome.resultUnknown,
+        wrote: outcome.wrote,
+        stdout: boundedRedactedStream(outcome.stdout),
+        stderr: boundedRedactedStream(outcome.stderr),
+        pagination: result.pagination,
+        output: result.output ? result.output.slice(0, 20_000) : undefined,
+        error: result.error ? this.tr(result.error) : undefined,
         suggestion: result.suggestion ? this.tr(result.suggestion) : undefined,
         endedAt: Date.now()
       })
@@ -1485,19 +2380,68 @@ export class AgentRunner extends EventEmitter {
         auditCommand,
         merged.risk,
         approvalDecision,
-        result.output
+        result.error ? `错误：${result.error}` : result.output
       )
+      recordOutcome()
+
+      // Any executed state change invalidates earlier verification results and
+      // triggers a fresh run of the user-confirmed read-only checks.
+      const mutating =
+        call.name === 'write_file' ||
+        (call.name === 'exec_command' && merged.risk !== 'low')
+      const appliedChange =
+        call.name === 'write_file'
+          ? outcome.wrote || kind === 'connection_lost' || (kind === 'unknown' && outcome.resultUnknown)
+          : mutating &&
+            (kind === 'success' ||
+              kind === 'non_zero_exit' ||
+              kind === 'timeout' ||
+              kind === 'unknown' ||
+              kind === 'connection_lost')
+      if (appliedChange && !run.controller.signal.aborted) {
+        run.verification.changeGeneration += 1
+        run.recorder.addChange(call.name, Date.now())
+        this.emitVerification(run)
+        this.persistSummary(run)
+        await this.runChecksAfterChange(run)
+      }
+
+      if (result.error) {
+        const suffix = result.suggestion ? `\n修复建议：${result.suggestion}` : ''
+        const partial = result.output ? `\n输出：\n${result.output}` : ''
+        return `工具执行失败：${result.error}${partial}${suffix}`
+      }
       const text = result.output || '（无输出）'
-      return result.suggestion ? `${text}\n提示：${result.suggestion}` : text
+      const notes: string[] = []
+      if (kind === 'timeout') notes.push('[执行结果：命令超时，输出可能不完整]')
+      if (kind === 'connection_lost' || outcome.resultUnknown) {
+        notes.push('[执行结果：连接中断或结果未知，不能假定成功]')
+      }
+      if (kind === 'cancelled') notes.push('[执行结果：已取消]')
+      if (kind === 'non_zero_exit') {
+        notes.push(
+          `[执行结果：退出码 ${outcome.exitCode}；非零退出不自动等同于失败，请按操作语义判断]`
+        )
+      }
+      if (kind === 'written') notes.push('[执行结果：文件已保存，写入成功不代表服务已生效]')
+      if (outcome.truncated) notes.push('[执行结果：输出已截断，可能不完整]')
+      if (result.suggestion) notes.push(`提示：${result.suggestion}`)
+      if (run.verification.definitions.length > 0 && appliedChange) {
+        notes.push('[已自动重新运行用户确认的验收检查，结果以 verify_check / 任务结果面板的结构化结果为准]')
+      }
+      return notes.length > 0 ? `${text}\n${notes.join('\n')}` : text
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       patch({
         status: run.controller.signal.aborted ? 'cancelled' : 'failed',
+        outcome: run.controller.signal.aborted ? 'cancelled' : 'error',
+        cancelled: run.controller.signal.aborted,
         error: this.tr(message),
         suggestion: this.tr(`工具执行异常：${message}。检查命令语法与参数后重试。`),
         endedAt: Date.now()
       })
       this.audit(run, call.name, auditCommand, merged.risk, approvalDecision, `异常：${message}`)
+      recordOutcome()
       return `工具执行异常：${message}`
     }
   }

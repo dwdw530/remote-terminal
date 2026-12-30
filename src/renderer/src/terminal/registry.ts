@@ -31,6 +31,8 @@ export interface PaneSnapshot {
   searchResultCount: number
   /** True once any remote output or local notice has been written to this terminal. */
   hasOutput: boolean
+  /** Scrollback cap fixed when this xterm instance was created. */
+  scrollbackLines: number
 }
 
 export interface ShortcutHooks {
@@ -134,7 +136,8 @@ export class TerminalInstance {
     terminalId: null,
     searchResultIndex: -1,
     searchResultCount: 0,
-    hasOutput: false
+    hasOutput: false,
+    scrollbackLines: DEFAULT_APPEARANCE_SETTINGS.terminalScrollbackLines
   }
 
   private listeners = new Set<(snap: PaneSnapshot) => void>()
@@ -158,18 +161,19 @@ export class TerminalInstance {
     this.paneId = paneId
     this.sessionId = sessionId
     this.resolvedTheme = appearance.resolvedTheme
+    this.snapshot = { ...this.snapshot, scrollbackLines: appearance.terminalScrollbackLines }
 
     this.hostEl = document.createElement('div')
     this.hostEl.className = 'xterm-host'
 
     this.term = new Terminal({
       allowProposedApi: true,
-      cursorBlink: true,
-      cursorStyle: 'bar',
+      cursorBlink: appearance.terminalCursorBlink,
+      cursorStyle: appearance.terminalCursorStyle,
       fontFamily: TERMINAL_FONT_STACKS[appearance.terminalFontFamily],
       fontSize: appearance.terminalFontSize,
       lineHeight: appearance.terminalLineHeight,
-      scrollback: 10_000,
+      scrollback: appearance.terminalScrollbackLines,
       fastScrollSensitivity: 5,
       smoothScrollDuration: 0,
       theme: terminalThemeFor(appearance.resolvedTheme)
@@ -301,11 +305,20 @@ export class TerminalInstance {
       options.fontSize !== appearance.terminalFontSize ||
       options.lineHeight !== appearance.terminalLineHeight
     const themeChanged = this.resolvedTheme !== appearance.resolvedTheme
-    if (!fontChanged && !themeChanged) return
+    const cursorChanged =
+      options.cursorStyle !== appearance.terminalCursorStyle ||
+      options.cursorBlink !== appearance.terminalCursorBlink
+    // Scrollback is fixed per xterm instance on purpose: changing the default
+    // must not truncate output that is already being searched or selected.
+    if (!fontChanged && !themeChanged && !cursorChanged) return
     if (fontChanged) {
       options.fontFamily = fontFamily
       options.fontSize = appearance.terminalFontSize
       options.lineHeight = appearance.terminalLineHeight
+    }
+    if (cursorChanged) {
+      options.cursorStyle = appearance.terminalCursorStyle
+      options.cursorBlink = appearance.terminalCursorBlink
     }
     if (themeChanged) {
       this.resolvedTheme = appearance.resolvedTheme
@@ -647,13 +660,21 @@ class TerminalRegistry {
   applyAppearance(appearance: TerminalRuntimeAppearance): void {
     const previous = this.appearance
     this.appearance = appearance
+    // Scrollback changes only affect future instances; existing ones keep their cap.
     if (
       previous.terminalFontFamily === appearance.terminalFontFamily &&
       previous.terminalFontSize === appearance.terminalFontSize &&
       previous.terminalLineHeight === appearance.terminalLineHeight &&
+      previous.terminalCursorStyle === appearance.terminalCursorStyle &&
+      previous.terminalCursorBlink === appearance.terminalCursorBlink &&
       previous.resolvedTheme === appearance.resolvedTheme
     ) return
     for (const instance of this.byPane.values()) instance.applyAppearance(appearance)
+  }
+
+  /** Scrollback cap that the next created terminal will use. */
+  getNewTerminalScrollback(): number {
+    return this.appearance.terminalScrollbackLines
   }
 
   applySnapshot(snapshot: AppearanceStateSnapshot): void {
@@ -719,7 +740,9 @@ class TerminalRegistry {
     this.ensureListeners()
     let instance = this.byPane.get(paneId)
     if (!instance) {
-      instance = new TerminalInstance(this, paneId, sessionId, this.appearance)
+      // Creation-time snapshot of the latest confirmed preferences; a later
+      // preference change never rewrites an existing instance's scrollback.
+      instance = new TerminalInstance(this, paneId, sessionId, { ...this.appearance })
       this.byPane.set(paneId, instance)
     }
     return instance

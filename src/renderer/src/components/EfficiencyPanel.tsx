@@ -30,6 +30,7 @@ interface EfficiencyPanelProps {
   sendSnapshotStaleReason: (snapshot: SendSnapshot) => string | null
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
+  hidden?: boolean
 }
 
 interface QuickFormState {
@@ -87,7 +88,8 @@ export function EfficiencyPanel({
   describeSendTargets,
   sendSnapshotStaleReason,
   onClose,
-  onNotice
+  onNotice,
+  hidden = false
 }: EfficiencyPanelProps): React.JSX.Element {
   useLanguage()
   const [tab, setTab] = useState<'quick' | 'history'>('quick')
@@ -284,7 +286,10 @@ export function EfficiencyPanel({
   }
 
   return (
-    <section className="efficiency-drawer" aria-label={t('效率工具')}>
+    <section
+      className={`efficiency-drawer${hidden ? ' is-dock-hidden' : ''}`}
+      aria-label={t('效率工具')}
+    >
       <header className="drawer-header">
         <div className="drawer-title">
           <strong>{t('效率工具')}</strong>

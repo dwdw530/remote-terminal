@@ -14,6 +14,7 @@ interface PortForwardPanelProps {
   preferredSessionId: string | null
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
+  hidden?: boolean
 }
 
 interface ForwardForm {
@@ -61,7 +62,8 @@ export function PortForwardPanel({
   states,
   preferredSessionId,
   onClose,
-  onNotice
+  onNotice,
+  hidden = false
 }: PortForwardPanelProps): React.JSX.Element {
   useLanguage()
   const sshSessions = useMemo(() => sessions.filter((s) => s.type === 'ssh'), [sessions])
@@ -210,7 +212,10 @@ export function PortForwardPanel({
   const formNonLoopback = Boolean(form && !isLoopback(form.bindHost))
 
   return (
-    <section className="portforward-drawer" aria-label={t('端口转发')}>
+    <section
+      className={`portforward-drawer${hidden ? ' is-dock-hidden' : ''}`}
+      aria-label={t('端口转发')}
+    >
       <div className="drawer-header pf-header">
         <div className="drawer-title">{t('端口转发')}</div>
         <div className="eff-scope-toggle pf-scope">

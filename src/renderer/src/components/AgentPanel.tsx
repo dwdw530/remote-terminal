@@ -2,19 +2,37 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type {
   AiApiProtocol,
   AiAuditEntry,
+  AiContextAttachment,
+  AiContextCaptureInput,
   AiConversationSummary,
   AiHistoryMessage,
   AiProviderInput,
   AiProviderRecord,
   AiProxyMode,
   AiRunEvent,
+  AiRunProgress,
   AiRunSnapshot,
+  AiRunStatus,
+  AiStopReason,
+  AiTaskRecordSaveState,
+  AiTaskVerification,
   AiToolCallInfo,
+  AiToolOutcomeKind,
+  AiVerificationCheckInput,
   ConnectionState,
   SessionRecord
 } from '@shared/types'
+import {
+  AI_ATTACHMENT_KIND_LABELS,
+  AI_ATTACHMENT_LIMITS,
+  ATTACHMENT_BUDGET_ERROR,
+  SENSITIVE_READ_CONFIRM_PREFIX,
+  evaluateAttachmentContextBudget
+} from '@shared/aiAttachments'
 import { MarkdownView } from './MarkdownView'
 import { AgentHistoryModal } from './AgentHistoryModal'
+import { AgentRunStatusRow } from './AgentRunStatusRow'
+import { Icon } from './Icons'
 import { t, useLanguage } from '../i18n'
 import { useSshTarget } from '../workspace/useSshTarget'
 import {
@@ -22,6 +40,16 @@ import {
   DraftStore,
   formatClockTime
 } from '../workspace/agentHistory'
+import {
+  callActionLabel,
+  isModificationCall,
+  summarizeExecution
+} from '../workspace/agentExecution'
+import {
+  acceptProgress,
+  runOutcomeKey,
+  verificationConclusion
+} from '../workspace/runProgress'
 
 interface AgentPanelProps {
   sessions: SessionRecord[]
@@ -29,11 +57,14 @@ interface AgentPanelProps {
   preferredSessionId: string | null
   activeTerminalId?: string | null
   saveHistoryEnabled?: boolean
-  draftPrompt?: { id: number; sessionId: string; text: string } | null
+  draftPrompt?: { id: number; sessionId: string; text: string; attachment?: AiContextCaptureInput } | null
+  attachmentRequest?: { id: number; sessionId: string; input: AiContextCaptureInput } | null
   onFillTerminal?: (code: string) => void
   onOpenSftpPath?: (sessionId: string, path: string) => void
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
+  /** Hidden by the workbench; stays mounted so drafts, attachments and task state survive. */
+  hidden?: boolean
 }
 
 interface ProviderForm {
@@ -77,6 +108,40 @@ const callStatusLabel: Record<AiToolCallInfo['status'], string> = {
   cancelled: '已取消'
 }
 
+const outcomeLabel: Record<AiToolOutcomeKind, string> = {
+  success: '调用已结束',
+  non_zero_exit: '调用已结束（非零退出）',
+  timeout: '执行超时',
+  cancelled: '已取消',
+  connection_lost: '连接中断 / 结果未知',
+  unknown: '结果未知',
+  error: '执行失败',
+  written: '写入成功'
+}
+
+function outcomeCardClass(call: AiToolCallInfo): string {
+  const outcome = call.outcome
+  if (!outcome) return `call-${call.status}`
+  if (outcome === 'timeout' || outcome === 'unknown' || outcome === 'connection_lost' || outcome === 'error') {
+    return 'call-failed'
+  }
+  if (outcome === 'cancelled') return 'call-cancelled'
+  if (outcome === 'non_zero_exit') return 'call-nonzero'
+  return 'call-completed'
+}
+
+const verificationStatusLabel: Record<AiTaskVerification['status'], string> = {
+  unverified: '未验证',
+  passed: '已通过约定检查',
+  failed: '未通过'
+}
+
+const verificationCheckStatusLabel: Record<'passed' | 'failed' | 'unverified', string> = {
+  passed: '已通过',
+  failed: '未通过',
+  unverified: '未验证'
+}
+
 const planStatusLabel: Record<string, string> = {
   pending: '待处理',
   in_progress: '进行中',
@@ -88,6 +153,7 @@ const approvalLabel: Record<string, string> = {
   auto: '自动',
   approved: '已批准',
   rejected: '已拒绝操作',
+  cancelled: '系统取消',
   policy: '策略拒绝',
   'mcp-readonly': 'MCP 只读',
   'mcp-denied': 'MCP 已拒'
@@ -292,6 +358,235 @@ function PlanView({ steps }: { steps: AiRunSnapshot['steps'] }): React.JSX.Eleme
   )
 }
 
+function TaskResultView({
+  verification,
+  calls,
+  attachments,
+  runStatus,
+  stopReason,
+  recordState,
+  saveHistoryEnabled,
+  onViewRecord
+}: {
+  verification: AiTaskVerification
+  calls: AiToolCallInfo[]
+  attachments?: AiRunSnapshot['attachments']
+  runStatus: AiRunStatus
+  stopReason?: AiStopReason
+  recordState?: AiTaskRecordSaveState
+  saveHistoryEnabled?: boolean
+  onViewRecord?: () => void
+}): React.JSX.Element {
+  const summary = summarizeExecution(calls)
+  const changeCalls = calls.filter(isModificationCall)
+  const appliedChangeCalls = changeCalls.filter(
+    (c) =>
+      c.outcome === 'written' ||
+      c.outcome === 'success' ||
+      c.outcome === 'non_zero_exit' ||
+      c.outcome === 'timeout' ||
+      c.outcome === 'unknown' ||
+      c.outcome === 'connection_lost'
+  )
+  const savedWrites = appliedChangeCalls.filter(
+    (c) => c.name === 'write_file' && c.outcome === 'written'
+  )
+  const status = verification.status
+  const terminal = runStatus !== 'running'
+  const outcome = terminal ? t(runOutcomeKey(runStatus, stopReason)) : ''
+  const conclusion = verificationConclusion(verification)
+  const recordWarning =
+    recordState === 'not_saved' && saveHistoryEnabled
+      ? t('任务结果仅本次可见（任务记录未保存）')
+      : recordState === 'incomplete'
+        ? t('记录不完整（部分任务记录未能保存）')
+        : ''
+  const nextStep = (() => {
+    if (!terminal) return ''
+    if (!verification.configured) {
+      return t(
+        '下一步：本次未配置验收项，无法据此判断服务是否已生效；如需确认请配置验收检查或手动验证。'
+      )
+    }
+    if (status === 'passed') {
+      return t('下一步：约定检查已通过，可继续后续操作或人工复核业务效果。')
+    }
+    if (status === 'failed') {
+      return t('下一步：根据未通过的检查项修复问题，并重新运行约定检查；不要把未通过当作已修复。')
+    }
+    return t(
+      '下一步：仍有检查未运行、已过期或无法判定；检查 SSH 连接后重新运行约定检查，未验证不等于通过。'
+    )
+  })()
+  return (
+    <div className={`agent-task-result verify-${status}`} data-testid="agent-task-result">
+      <div className="agent-task-result-head">
+        <strong>{terminal ? t('任务结果：{outcome}', { outcome }) : t('执行中')}</strong>
+        <span className={`agent-tag verify-tag-${status}`}>
+          {t(verificationStatusLabel[status])}
+        </span>
+        {recordWarning && <span className="agent-tag">{recordWarning}</span>}
+        {terminal && onViewRecord && (recordState === 'saved' || recordState === 'incomplete') && (
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            data-testid="task-view-record"
+            onClick={onViewRecord}
+          >
+            {t('查看记录')}
+          </button>
+        )}
+      </div>
+      <dl className="agent-result-summary">
+        <div>
+          <dt>{t('已做')}</dt>
+          <dd>
+            {t('{checks} 项检查，{changes} 项实际修改', {
+              checks: summary.checks,
+              changes: appliedChangeCalls.length
+            })}
+          </dd>
+        </div>
+        <div>
+          <dt>{t('修改')}</dt>
+          <dd>
+            {appliedChangeCalls.length > 0
+              ? t('{count} 项变更类调用', { count: appliedChangeCalls.length })
+              : t('0 项')}
+          </dd>
+        </div>
+        <div>
+          <dt>{t('验收')}</dt>
+          <dd data-testid="task-conclusion">
+            <span className={`verify-tag-${status}`}>
+              {conclusion ? t(conclusion.key, conclusion.params) : t('未验证')}
+            </span>
+          </dd>
+        </div>
+        {terminal && nextStep && (
+          <div>
+            <dt>{t('下一步')}</dt>
+            <dd>{nextStep}</dd>
+          </div>
+        )}
+      </dl>
+      {savedWrites.length > 0 && (
+        <div className="agent-task-note" data-testid="task-file-saved-note">
+          {t('文件已保存 {count} 项；文件已保存不等于服务已生效或验收通过。', {
+            count: savedWrites.length
+          })}
+        </div>
+      )}
+      {summary.attention.length > 0 && (
+        <div className="agent-result-attention" role="status" data-testid="task-attention">
+          {summary.attention.map((c) => (
+            <div key={c.toolCallId} className="agent-result-attention-row">
+              <strong>{t(callActionLabel(c.name))}</strong>{' '}
+              <span className={`agent-tag outcome-${c.outcome ?? 'unknown'}`}>
+                {c.outcome ? t(outcomeLabel[c.outcome]) : t(callStatusLabel[c.status])}
+              </span>
+              {c.resultUnknown && <span className="agent-tag">{t('结果未知')}</span>}
+              {c.timedOut && <span className="agent-tag">{t('超时')}</span>}
+              {c.truncated && <span className="agent-tag">{t('输出已截断')}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+      <details className="agent-result-details" data-testid="agent-result-details">
+        <summary>
+          {t('验收详情与执行证据（{checks} 项检查 / {calls} 次调用）', {
+            checks: verification.definitions.length,
+            calls: calls.length
+          })}
+        </summary>
+        {status === 'passed' && (
+          <div className="agent-task-note">
+            {t('已通过用户确认的约定检查；不代表机器整体健康或所有业务目标都已完成。')}
+          </div>
+        )}
+        {!verification.configured && (
+          <div className="agent-task-note">
+            {t('本次运行未配置验收项，任务状态为未验证；未验证不等于失败或成功。')}
+          </div>
+        )}
+        {verification.checks.length > 0 && (
+          <div className="agent-task-checks">
+            {verification.checks.map((c) => (
+              <div key={c.checkId} className={`agent-check-row check-${c.status}`}>
+                <div className="agent-check-head">
+                  <span className="mono">{c.checkId}</span>
+                  <span className={`agent-tag verify-tag-${c.status}`}>
+                    {t(verificationCheckStatusLabel[c.status])}
+                  </span>
+                  {c.exitCodeOnly && <span className="agent-tag">{t('仅验证退出码')}</span>}
+                  {c.truncated && <span className="agent-tag">{t('输出已截断')}</span>}
+                  {c.timedOut && <span className="agent-tag">{t('超时')}</span>}
+                  {c.cancelled && <span className="agent-tag">{t('已取消')}</span>}
+                </div>
+                <div className="agent-check-cmd mono">{c.command}</div>
+                <div className="agent-check-meta">
+                  {t('目录：{cwd} · 预期退出码：{expected} · 实际退出码：{actual}', {
+                    cwd: c.cwd,
+                    expected: c.expectedExitCode,
+                    actual: c.exitCode === null ? t('未知') : c.exitCode
+                  })}
+                </div>
+                {c.expectedOutputContains !== undefined && (
+                  <div className="agent-check-meta">
+                    {t('字面输出条件：{literal}', {
+                      literal: JSON.stringify(c.expectedOutputContains)
+                    })}
+                  </div>
+                )}
+                {c.reason && <div className="agent-check-reason">{c.reason}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="agent-task-evidence">
+          {t('工具调用 {calls} 次；已执行变更类工具调用 {changes} 次；约定检查 {checks} 项。', {
+            calls: calls.length,
+            changes: appliedChangeCalls.length,
+            checks: verification.definitions.length
+          })}
+        </div>
+        {appliedChangeCalls.length > 0 && (
+          <div className="agent-task-changes">
+            <div className="agent-task-note">{t('实际执行的变更类调用：')}</div>
+            {appliedChangeCalls.map((c) => (
+              <div key={c.toolCallId} className="agent-task-change">
+                <span className="mono">{c.name}</span>{' '}
+                <span className="mono">
+                  {prettyArgs(c.arguments).replace(/\s+/g, ' ').slice(0, 200)}
+                </span>{' '}
+                {c.outcome && (
+                  <span className={`agent-tag outcome-${c.outcome}`}>
+                    {t(outcomeLabel[c.outcome])}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {attachments && attachments.length > 0 && (
+          <div className="agent-task-attachments">
+            <div className="agent-task-note">
+              {t('本次材料（仅来源说明，发送时已按用户勾选）：')}
+            </div>
+            {attachments.map((a) => (
+              <div key={a.id} className="agent-attachment-summary">
+                {t(AI_ATTACHMENT_KIND_LABELS[a.kind])} · {a.hostName} · {a.sourceLabel} ·{' '}
+                {t('{count} 字符', { count: a.charCount })}
+                {a.truncated ? ` · ${t('已截断')}` : ''}
+              </div>
+            ))}
+          </div>
+        )}
+      </details>
+    </div>
+  )
+}
+
 function ReasoningBlock({
   text,
   streaming
@@ -326,6 +621,11 @@ interface LiveTurn {
   messages: Array<{ text: string; reasoning?: string; messageId?: number | null }>
   pendingApproval: AiRunSnapshot['pendingApproval']
   pendingQuestion: AiRunSnapshot['pendingQuestion']
+  verification?: AiTaskVerification
+  attachments?: AiRunSnapshot['attachments']
+  progress?: AiRunProgress
+  stopReason?: AiStopReason
+  recordState?: AiTaskRecordSaveState
 }
 
 interface ChatMessageRow {
@@ -338,6 +638,8 @@ interface ChatMessageRow {
   live?: boolean
   failed?: boolean
   error?: string
+  /** Archived turn whose compact outcome block is rendered after its messages. */
+  outcomeTurn?: LiveTurn
 }
 
 function historyToRow(m: AiHistoryMessage): ChatMessageRow {
@@ -358,10 +660,12 @@ export function AgentPanel({
   activeTerminalId,
   saveHistoryEnabled = true,
   draftPrompt,
+  attachmentRequest,
   onFillTerminal,
   onOpenSftpPath,
   onClose,
-  onNotice
+  onNotice,
+  hidden = false
 }: AgentPanelProps): React.JSX.Element {
   useLanguage()
 
@@ -369,6 +673,7 @@ export function AgentPanel({
   const [providerId, setProviderId] = useState('')
   const [prompt, setPrompt] = useState('')
   const [analyzeOnly, setAnalyzeOnly] = useState(false)
+  const [verifyEditorOpen, setVerifyEditorOpen] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [showMore, setShowMore] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
@@ -403,20 +708,54 @@ export function AgentPanel({
     kind: 'approval' | 'question'
     text: string
   } | null>(null)
+  const [expiredRunId, setExpiredRunId] = useState<string | null>(null)
+  const [historyPreset, setHistoryPreset] = useState<{
+    tab: 'conversations' | 'tasks'
+    runId?: string
+  } | null>(null)
 
   const running = run?.status === 'running'
+  const busyRef = useRef(false)
   const busy = starting || running
+  busyRef.current = busy
   const { sshSessions, targetId: sessionId, setTarget: setSessionId } = useSshTarget(
     sessions, preferredSessionId, busy
   )
   const [view, setView] = useState<'chat' | 'audit'>('chat')
   const [sensitiveConfirm, setSensitiveConfirm] = useState(false)
+  const [attachments, setAttachments] = useState<AiContextAttachment[]>([])
+  const attachmentsRef = useRef<AiContextAttachment[]>([])
+  attachmentsRef.current = attachments
+  const [attachmentBusy, setAttachmentBusy] = useState(0)
+  const [sensitivePending, setSensitivePending] = useState<{
+    input: AiContextCaptureInput
+    message: string
+  } | null>(null)
+  const [verificationChecks, setVerificationChecks] = useState<
+    Array<{
+      id: string
+      command: string
+      cwd: string
+      expectedExitCode: string
+      expectedOutputContains: string
+    }>
+  >([])
+  const verificationCounterRef = useRef(0)
+  const captureSeqRef = useRef(0)
+  const attachmentInputsRef = useRef<Record<string, AiContextCaptureInput>>({})
+  const pendingCaptureRef = useRef<{ sessionId: string; input: AiContextCaptureInput } | null>(
+    null
+  )
+  const attachmentScopeRef = useRef('')
 
   const mountedRef = useRef(true)
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const historyButtonRef = useRef<HTMLButtonElement | null>(null)
+  const historyReturnFocusRef = useRef<HTMLElement | null>(null)
   const moreRef = useRef<HTMLDivElement | null>(null)
+  const approvalHeadingRef = useRef<HTMLElement | null>(null)
+  const questionInputRef = useRef<HTMLInputElement | null>(null)
   const runIdRef = useRef<string | null>(null)
   const sessionIdRef = useRef('')
   sessionIdRef.current = sessionId
@@ -454,6 +793,114 @@ export function AgentPanel({
   const notify = useCallback(
     (text: string, tone: 'info' | 'error' = 'info') => onNotice?.(text, tone),
     [onNotice]
+  )
+
+  const discardAttachmentToken = useCallback((id: string): void => {
+    void window.remoteApi.ai.discardContext(id).catch(() => undefined)
+  }, [])
+
+  const removeAttachment = useCallback(
+    (id: string): void => {
+      discardAttachmentToken(id)
+      delete attachmentInputsRef.current[id]
+      setAttachments((list) => list.filter((item) => item.id !== id))
+    },
+    [discardAttachmentToken]
+  )
+
+  const clearAttachments = useCallback((): void => {
+    captureSeqRef.current += 1
+    for (const item of attachmentsRef.current) {
+      discardAttachmentToken(item.id)
+    }
+    attachmentInputsRef.current = {}
+    setAttachments([])
+    setSensitivePending(null)
+    setAttachmentBusy(0)
+  }, [discardAttachmentToken])
+
+  const captureAttachment = useCallback(
+    async (
+      targetSessionId: string,
+      input: AiContextCaptureInput,
+      options?: { replaceId?: string }
+    ): Promise<void> => {
+      const targetConversationId = conversationIdRef.current
+      const seq = ++captureSeqRef.current
+      setAttachmentBusy((n) => n + 1)
+      const res = await window.remoteApi.ai.captureContext({
+        ...input,
+        sessionId: targetSessionId
+      })
+      if (!mountedRef.current) {
+        if (res.ok) discardAttachmentToken(res.data.id)
+        return
+      }
+      const stale =
+        seq !== captureSeqRef.current ||
+        sessionIdRef.current !== targetSessionId ||
+        conversationIdRef.current !== targetConversationId
+      if (stale) {
+        if (res.ok) discardAttachmentToken(res.data.id)
+        setAttachmentBusy((n) => Math.max(0, n - 1))
+        return
+      }
+      setAttachmentBusy((n) => Math.max(0, n - 1))
+      if (!res.ok) {
+        if (
+          input.kind === 'file_snippet' &&
+          res.error.startsWith(SENSITIVE_READ_CONFIRM_PREFIX)
+        ) {
+          setSensitivePending({
+            input: { ...input, sessionId: targetSessionId },
+            message: res.error.slice(SENSITIVE_READ_CONFIRM_PREFIX.length).trim()
+          })
+          return
+        }
+        notify(res.error, 'error')
+        return
+      }
+      const attachment = res.data
+      const existing = attachmentsRef.current.filter((item) => item.id !== options?.replaceId)
+      const totalBytes =
+        existing.reduce(
+          (sum, item) => sum + new TextEncoder().encode(item.preview).length,
+          0
+        ) + new TextEncoder().encode(attachment.preview).length
+      if (existing.length + 1 > AI_ATTACHMENT_LIMITS.maxAttachments) {
+        discardAttachmentToken(attachment.id)
+        notify(
+          t('附件数量已达上限（最多 {count} 个），请删除不需要的材料后重试', {
+            count: AI_ATTACHMENT_LIMITS.maxAttachments
+          }),
+          'error'
+        )
+        return
+      }
+      if (totalBytes > AI_ATTACHMENT_LIMITS.maxTotalUtf8Bytes) {
+        discardAttachmentToken(attachment.id)
+        notify(t('附件正文总量超过 64 KiB，请删除或缩小片段后重试'), 'error')
+        return
+      }
+      if (options?.replaceId) {
+        discardAttachmentToken(options.replaceId)
+        delete attachmentInputsRef.current[options.replaceId]
+      }
+      const storedInput: AiContextCaptureInput = {
+        ...input,
+        sessionId: targetSessionId,
+        ...(options?.replaceId ? { refresh: undefined } : {})
+      }
+      attachmentInputsRef.current[attachment.id] = storedInput
+      setAttachments((list) => {
+        const next = options?.replaceId
+          ? list.filter((item) => item.id !== options.replaceId)
+          : list.slice()
+        next.push(attachment)
+        return next
+      })
+    },
+    [discardAttachmentToken, notify]
   )
 
   const saveCurrentDraft = useCallback((sid: string, convId: string, text: string): void => {
@@ -519,6 +966,39 @@ export function AgentPanel({
     },
     [notify]
   )
+
+  const refreshRunSnapshot = useCallback(async (sid: string, runId: string): Promise<void> => {
+    if (!sid || !runId) return
+    const res = await window.remoteApi.ai.getRun(runId)
+    if (!mountedRef.current || sessionIdRef.current !== sid) return
+    const knownId = runIdRef.current ?? liveTurnRef.current?.runId ?? null
+    if (knownId && knownId !== runId) return
+    if (!res.ok || !res.data) return
+    const snap = res.data
+    setRun(snap)
+    if (liveTurnRef.current?.runId === runId) {
+      setLiveTurn((prev) =>
+        prev && prev.runId === runId
+          ? {
+              ...prev,
+              status: snap.status,
+              error: snap.error,
+              calls: snap.calls,
+              steps: snap.steps,
+              pendingApproval: snap.pendingApproval,
+              pendingQuestion: snap.pendingQuestion,
+              verification: snap.verification,
+              progress: acceptProgress(prev.progress, snap.progress, snap.runId),
+              stopReason: snap.stopReason ?? prev.stopReason,
+              recordState: snap.recordState ?? prev.recordState
+            }
+          : prev
+      )
+    }
+    if (snap.status !== 'running' || (snap.progress?.remainingMs ?? 0) > 0) {
+      setExpiredRunId((cur) => (cur === runId ? null : cur))
+    }
+  }, [])
 
   const loadLatestHistory = useCallback(async (sid: string, convId: string): Promise<void> => {
     const seq = ++historyLoadSeqRef.current
@@ -665,10 +1145,21 @@ export function AgentPanel({
     const off = window.remoteApi.ai.onRunEvent((event: AiRunEvent) => {
       if (!mountedRef.current) return
       const activeId = runIdRef.current
-      if (!activeId && event.type === 'run_started') {
-        runIdRef.current = event.runId
+      if (event.type === 'run_started') {
+        if (!activeId) runIdRef.current = event.runId
+      } else if ('runId' in event) {
+        const boundId =
+          activeId ?? runRef.current?.runId ?? liveTurnRef.current?.runId ?? null
+        if (boundId && event.runId !== boundId) return
+        // A terminal update for the same run is processed at most once.
+        if (
+          event.type === 'run_finished' &&
+          runRef.current?.runId === event.runId &&
+          runRef.current.status !== 'running'
+        ) {
+          return
+        }
       }
-      if (activeId && 'runId' in event && event.runId !== activeId) return
 
       const currentLive = liveTurnRef.current
       const patchLive = (patch: Partial<LiveTurn>): void => {
@@ -696,7 +1187,8 @@ export function AgentPanel({
       switch (event.type) {
         case 'run_started': {
           archiveCurrentLive()
-          const snap = runRef.current
+          const snap =
+            runRef.current && runRef.current.runId === event.runId ? runRef.current : null
           setLiveTurn({
             runId: event.runId,
             sessionId: event.sessionId,
@@ -709,9 +1201,14 @@ export function AgentPanel({
             steps: snap?.steps ?? [],
             messages: [],
             pendingApproval: null,
-            pendingQuestion: null
+            pendingQuestion: null,
+            verification: snap?.verification,
+            attachments: snap?.attachments,
+            progress: snap?.progress,
+            stopReason: snap?.stopReason,
+            recordState: snap?.recordState
           })
-          setRunMessages([])
+          setExpiredRunId(null)
           setStreamText('')
           setReasoningText('')
           setSensitiveConfirm(false)
@@ -734,8 +1231,39 @@ export function AgentPanel({
               })
           }
           void window.remoteApi.ai.getRun(event.runId).then((r) => {
-            if (r.ok && r.data && mountedRef.current) setRun(r.data)
+            if (
+              r.ok &&
+              r.data &&
+              mountedRef.current &&
+              runIdRef.current === event.runId
+            ) {
+              setRun((prev) => (prev && prev.runId === event.runId ? r.data! : prev))
+            }
           })
+          break
+        }
+        case 'run_progress': {
+          const incoming = event.progress
+          setRun((prev) =>
+            prev && prev.runId === incoming.runId
+              ? {
+                  ...prev,
+                  progress: acceptProgress(prev.progress, incoming, incoming.runId),
+                  stopReason: incoming.stopReason ?? prev.stopReason,
+                  recordState: incoming.recordState ?? prev.recordState
+                }
+              : prev
+          )
+          setLiveTurn((prev) =>
+            prev && prev.runId === incoming.runId
+              ? {
+                  ...prev,
+                  progress: acceptProgress(prev.progress, incoming, incoming.runId),
+                  stopReason: incoming.stopReason ?? prev.stopReason,
+                  recordState: incoming.recordState ?? prev.recordState
+                }
+              : prev
+          )
           break
         }
         case 'assistant_delta':
@@ -827,6 +1355,10 @@ export function AgentPanel({
           setRun((prev) => (prev ? { ...prev, steps: event.steps } : prev))
           patchLive({ steps: event.steps })
           break
+        case 'verification_update':
+          setRun((prev) => (prev ? { ...prev, verification: event.verification } : prev))
+          patchLive({ verification: event.verification })
+          break
         case 'run_finished': {
           setRun((prev) =>
             prev
@@ -836,7 +1368,13 @@ export function AgentPanel({
                   error: event.error,
                   pendingApproval: null,
                   pendingQuestion: null,
-                  endedAt: Date.now()
+                  stopReason: event.stopReason ?? prev.stopReason,
+                  progress: event.progress
+                    ? acceptProgress(prev.progress, event.progress, event.runId)
+                    : prev.progress,
+                  recordState: event.recordState ?? prev.recordState,
+                  ...(event.verification ? { verification: event.verification } : {}),
+                  endedAt: prev.endedAt ?? Date.now()
                 }
               : prev
           )
@@ -847,10 +1385,17 @@ export function AgentPanel({
                   status: event.status,
                   error: event.error,
                   pendingApproval: null,
-                  pendingQuestion: null
+                  pendingQuestion: null,
+                  stopReason: event.stopReason ?? prev.stopReason,
+                  progress: event.progress
+                    ? acceptProgress(prev.progress, event.progress, event.runId)
+                    : prev.progress,
+                  recordState: event.recordState ?? prev.recordState,
+                  ...(event.verification ? { verification: event.verification } : {})
                 }
               : prev
           )
+          setExpiredRunId((cur) => (cur === event.runId ? null : cur))
           setHistoryAttention(null)
           // Preserve partial output from a stopped/failed stream as live feedback.
           if (event.status === 'cancelled' || event.status === 'failed') {
@@ -976,12 +1521,60 @@ export function AgentPanel({
     setHistoryAttention(null)
     setShowMore(false)
     setEphemeralTurns([])
+    setExpiredRunId(null)
+    setHistoryPreset(null)
+    runIdRef.current = null
     pendingScrollRef.current = { kind: 'bottom' }
   }, [sessionId])
 
   useEffect(() => {
     if (sessionId) void refreshConversations(sessionId)
   }, [sessionId, refreshConversations])
+
+  // Restore a running task after panel remount or host activation (single snapshot pull).
+  useEffect(() => {
+    if (!sessionId) return
+    const sid = sessionId
+    let cancelled = false
+    void window.remoteApi.ai.listRuns().then((res) => {
+      if (cancelled || !mountedRef.current || sessionIdRef.current !== sid || !res.ok) return
+      const active = res.data.find((r) => r.sessionId === sid && r.status === 'running')
+      if (!active) return
+      if (runIdRef.current && runIdRef.current !== active.runId) return
+      if (liveTurnRef.current?.runId === active.runId) {
+        setRun(active)
+        return
+      }
+      runIdRef.current = active.runId
+      setRun(active)
+      setLiveTurn({
+        runId: active.runId,
+        sessionId: active.sessionId,
+        conversationId: active.conversationId,
+        userMessageId: active.userMessageId ?? null,
+        prompt: active.prompt,
+        startedAt: active.startedAt,
+        status: active.status,
+        calls: active.calls,
+        steps: active.steps,
+        messages: [],
+        pendingApproval: active.pendingApproval,
+        pendingQuestion: active.pendingQuestion,
+        verification: active.verification,
+        attachments: active.attachments,
+        progress: active.progress,
+        stopReason: active.stopReason,
+        recordState: active.recordState
+      })
+      if (active.conversationId && active.conversationId !== conversationIdRef.current) {
+        conversationIdRef.current = active.conversationId
+        setConversationId(active.conversationId)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId])
 
   // Load persisted conversation history when the session or selected conversation changes.
   // A live run owns the conversation while it runs (its start/finish handlers refresh history).
@@ -1058,6 +1651,14 @@ export function AgentPanel({
       injectedPromptRef.current = { sessionId: draftPrompt.sessionId, text: draftPrompt.text }
       setSessionId(draftPrompt.sessionId)
     }
+    if (draftPrompt.attachment) {
+      const attachment = draftPrompt.attachment
+      if (draftPrompt.sessionId === sessionIdRef.current) {
+        void captureAttachment(draftPrompt.sessionId, attachment)
+      } else {
+        pendingCaptureRef.current = { sessionId: draftPrompt.sessionId, input: attachment }
+      }
+    }
     setView('chat')
     const text = draftPrompt.text
     requestAnimationFrame(() => {
@@ -1069,6 +1670,42 @@ export function AgentPanel({
     // Only re-run for a new draft; session list refreshes must not overwrite typing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftPrompt?.id])
+
+  // Draft attachments are isolated per host + conversation: never carry materials across.
+  useEffect(() => {
+    const nextScope = sessionId ? `${sessionId}::${conversationId}` : ''
+    if (attachmentScopeRef.current === nextScope) return
+    attachmentScopeRef.current = nextScope
+    clearAttachments()
+  }, [sessionId, conversationId, clearAttachments])
+
+  // Consume a capture request once the target session is active.
+  useEffect(() => {
+    const pending = pendingCaptureRef.current
+    if (!pending || !sessionId || pending.sessionId !== sessionId) return
+    pendingCaptureRef.current = null
+    void captureAttachment(pending.sessionId, pending.input)
+  }, [sessionId, conversationId, captureAttachment])
+
+  // Explicit attach requests from Monitor / SFTP / editor panels.
+  useEffect(() => {
+    if (!attachmentRequest) return
+    if (sessionIdRef.current === attachmentRequest.sessionId) {
+      void captureAttachment(attachmentRequest.sessionId, attachmentRequest.input)
+      return
+    }
+    if (busyRef.current) {
+      notify(t('当前任务运行或审批中，无法切换主机附加材料'), 'error')
+      return
+    }
+    pendingCaptureRef.current = {
+      sessionId: attachmentRequest.sessionId,
+      input: attachmentRequest.input
+    }
+    setSessionId(attachmentRequest.sessionId)
+    // Only re-run for a new request id.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachmentRequest?.id])
 
   // Close the "more" menu on outside click or Escape.
   useEffect(() => {
@@ -1093,6 +1730,7 @@ export function AgentPanel({
     setRunMessages([])
     setStreamText('')
     setReasoningText('')
+    setExpiredRunId(null)
     runIdRef.current = null
   }
 
@@ -1109,7 +1747,52 @@ export function AgentPanel({
       return
     }
     if (!prompt.trim()) return
+    if (attachmentBusy > 0) {
+      notify(t('附件仍在获取中，请稍候再发送'), 'error')
+      return
+    }
+    const checkInputs: AiVerificationCheckInput[] = []
+    for (const row of verificationChecks) {
+      if (!row.command.trim()) continue
+      let expected = 0
+      const rawExit = row.expectedExitCode.trim()
+      if (rawExit !== '') {
+        const n = Number(rawExit)
+        if (!Number.isInteger(n) || n < 0 || n > 255) {
+          notify(t('验收项预期退出码必须是 0-255 的整数'), 'error')
+          return
+        }
+        expected = n
+      }
+      checkInputs.push({
+        id: row.id,
+        command: row.command.trim(),
+        cwd: row.cwd.trim() || undefined,
+        expectedExitCode: expected,
+        expectedOutputContains:
+          row.expectedOutputContains.length > 0 ? row.expectedOutputContains : undefined
+      })
+    }
+    if (analyzeOnly && checkInputs.length > 0) {
+      notify(t('“只分析不执行”模式下不能配置需要执行命令的验收项'), 'error')
+      return
+    }
+    const pendingAttachments = attachments.slice()
     const pendingText = prompt
+    if (pendingAttachments.length > 0) {
+      const provider = providers.find((item) => item.id === providerId)
+      const attachmentChars = pendingAttachments.reduce(
+        (sum, item) => sum + item.source.charCount,
+        0
+      )
+      if (
+        evaluateAttachmentContextBudget(provider?.contextLimit, pendingText.length, attachmentChars)
+          .exceeded
+      ) {
+        notify(t(ATTACHMENT_BUDGET_ERROR), 'error')
+        return
+      }
+    }
     setStarting(true)
     // Remember whether the user was at the bottom so the new turn scrolls into view.
     stickToBottomRef.current = true
@@ -1122,7 +1805,9 @@ export function AgentPanel({
       prompt: pendingText,
       analyzeOnly,
       requireConversation: Boolean(conversationId) && saveHistoryEnabled,
-      terminalId: sessionId === preferredSessionId ? activeTerminalId ?? undefined : undefined
+      terminalId: sessionId === preferredSessionId ? activeTerminalId ?? undefined : undefined,
+      attachmentIds: pendingAttachments.map((item) => item.id),
+      verificationChecks: checkInputs.length > 0 ? checkInputs : undefined
     })
     setStarting(false)
     if (!mountedRef.current) return
@@ -1132,6 +1817,12 @@ export function AgentPanel({
     }
     setPrompt('')
     draftStore.clear(sessionId, conversationId)
+    // The run accepted the selected materials; release the main-process bodies.
+    for (const item of pendingAttachments) discardAttachmentToken(item.id)
+    attachmentInputsRef.current = {}
+    setAttachments([])
+    setSensitivePending(null)
+    setVerificationChecks([])
     setStreamText('')
     setReasoningText('')
     setRunMessages([])
@@ -1167,8 +1858,14 @@ export function AgentPanel({
       steps: res.data.steps,
       messages: [],
       pendingApproval: null,
-      pendingQuestion: null
+      pendingQuestion: null,
+      verification: res.data.verification,
+      attachments: res.data.attachments,
+      progress: res.data.progress,
+      stopReason: res.data.stopReason,
+      recordState: res.data.recordState
     })
+    setExpiredRunId(null)
     setView('chat')
     pendingScrollRef.current = { kind: 'bottom' }
     stickToBottomRef.current = true
@@ -1221,7 +1918,15 @@ export function AgentPanel({
       argsHash: req.argsHash,
       sensitiveConfirmed: decision === 'approved' && req.sensitive ? sensitiveConfirm : undefined
     })
-    if (!res.ok) notify(res.error, 'error')
+    if (!res.ok) {
+      notify(res.error, 'error')
+      return
+    }
+    if (res.data === false) {
+      // The request expired or the run already ended; show the latest phase.
+      notify(t('该请求已失效，当前任务状态已更新'), 'error')
+      if (run && sessionId) void refreshRunSnapshot(sessionId, run.runId)
+    }
   }
 
   async function submitQuestion(): Promise<void> {
@@ -1231,7 +1936,14 @@ export function AgentPanel({
       requestId: req.requestId,
       answer: questionAnswer
     })
-    if (!res.ok) notify(res.error, 'error')
+    if (!res.ok) {
+      notify(res.error, 'error')
+      return
+    }
+    if (res.data === false) {
+      notify(t('该请求已失效，当前任务状态已更新'), 'error')
+      if (run && sessionId) void refreshRunSnapshot(sessionId, run.runId)
+    }
   }
 
   function startEditProvider(p: AiProviderRecord): void {
@@ -1339,9 +2051,12 @@ export function AgentPanel({
     const hostName = sshSessions.find((s) => s.id === sessionId)?.name ?? sessionId
     if (
       !window.confirm(
-        t('确认清空主机“{host}”的全部 AI 对话历史？此操作会删除该主机的所有对话和消息。', {
-          host: hostName
-        })
+        t(
+          '确认清空主机“{host}”的全部 AI 对话历史？此操作会删除该主机的所有对话和消息，以及对应的新版任务记录；工具审计独立保留。',
+          {
+            host: hostName
+          }
+        )
       )
     ) {
       return
@@ -1402,15 +2117,18 @@ export function AgentPanel({
     const convTitle = conv ? conversationDisplayTitle(conv) : conversationId
     if (
       !window.confirm(
-        t('确认删除主机“{host}”中的对话“{title}”及其全部消息？', {
-          host: hostName,
-          title: convTitle
-        })
+        t(
+          '确认删除主机“{host}”中的对话“{title}”及其全部消息，以及对应的新版任务记录？工具审计独立保留。',
+          {
+            host: hostName,
+            title: convTitle
+          }
+        )
       )
     ) {
       return
     }
-    const res = await window.remoteApi.ai.deleteConversation(conversationId)
+    const res = await window.remoteApi.ai.deleteConversation(sessionId, conversationId)
     if (!mountedRef.current || sessionIdRef.current !== sessionId) return
     if (!res.ok) {
       notify(res.error, 'error')
@@ -1569,7 +2287,7 @@ export function AgentPanel({
   const visibleMessages: ChatMessageRow[] = (() => {
     const persistedIds = new Set(history.map((m) => m.id))
     const rows: ChatMessageRow[] = history.map(historyToRow)
-    const appendTurn = (turn: LiveTurn): void => {
+    const appendTurn = (turn: LiveTurn, includeOutcome = false): void => {
       const userPersisted =
         typeof turn.userMessageId === 'number' && persistedIds.has(turn.userMessageId)
       const userBoundaryPersisted =
@@ -1622,6 +2340,19 @@ export function AgentPanel({
           error: turn.error
         })
       }
+      if (
+        includeOutcome &&
+        turn.status !== 'running' &&
+        (turn.calls.length > 0 || turn.verification || turn.error)
+      ) {
+        rows.push({
+          key: `live-outcome-${turn.runId}`,
+          role: 'assistant',
+          content: '',
+          createdAt: new Date(turn.startedAt).toISOString(),
+          outcomeTurn: turn
+        })
+      }
     }
     const turnMatches =
       liveTurn &&
@@ -1633,7 +2364,7 @@ export function AgentPanel({
     for (const archived of ephemeralTurns) {
       if (archived.sessionId !== sessionId) continue
       if (archived.conversationId && archived.conversationId !== conversationId) continue
-      appendTurn(archived)
+      appendTurn(archived, true)
     }
     if (turnMatches && turnMatches.status !== 'running') {
       appendTurn(turnMatches)
@@ -1654,6 +2385,42 @@ export function AgentPanel({
     return rows
   })()
 
+  const currentTurn =
+    liveTurn &&
+    liveTurn.sessionId === sessionId &&
+    (!liveTurn.conversationId || liveTurn.conversationId === conversationId)
+      ? liveTurn
+      : null
+
+  const selectedProvider = providers.find((p) => p.id === providerId) ?? null
+  const selectedHost = sshSessions.find((s) => s.id === sessionId) ?? null
+  const providerTargetSummary = (() => {
+    if (!selectedProvider) return ''
+    let host = ''
+    try {
+      host = new URL(selectedProvider.baseUrl).host
+    } catch {
+      host = ''
+    }
+    let proxy = ''
+    const mode = selectedProvider.proxyMode ?? 'system'
+    if (mode === 'custom' || (mode === 'system' && selectedProvider.proxyUrl)) {
+      try {
+        proxy = new URL(selectedProvider.proxyUrl).host
+      } catch {
+        proxy = ''
+      }
+    }
+    const modeLabel =
+      mode === 'direct'
+        ? t('直连')
+        : mode === 'custom'
+          ? t('自定义代理')
+          : t('跟随系统代理')
+    return `${host}${proxy ? ` · ${modeLabel} ${proxy}` : ` · ${modeLabel}`}`
+  })()
+  const attachmentTotalChars = attachments.reduce((sum, item) => sum + item.source.charCount, 0)
+
   const showEmptyState =
     !historyLoading &&
     !historyError &&
@@ -1673,6 +2440,18 @@ export function AgentPanel({
       : busy
         ? 'busy'
         : null
+  const awaitingApproval = Boolean(run?.pendingApproval ?? activeLive?.pendingApproval)
+  const awaitingQuestion = Boolean(run?.pendingQuestion ?? activeLive?.pendingQuestion)
+  const executionSummary = currentTurn ? summarizeExecution(currentTurn.calls) : null
+  const hasAttentionContent =
+    awaitingApproval ||
+    awaitingQuestion ||
+    Boolean(
+      currentTurn &&
+        currentTurn.status === 'running' &&
+        executionSummary &&
+        executionSummary.attention.length > 0
+    )
 
   function handleHistoryContinue(target: AiConversationSummary): void {
     if (busy || starting) {
@@ -1696,8 +2475,40 @@ export function AgentPanel({
     })
   }
 
+  function refreshCurrentSnapshot(): void {
+    const id = run?.runId ?? currentTurn?.runId
+    if (id && sessionId) void refreshRunSnapshot(sessionId, id)
+  }
+
+  function handleExpire(): void {
+    if (currentTurn) setExpiredRunId(currentTurn.runId)
+    refreshCurrentSnapshot()
+  }
+
+  function goToRequest(kind: 'approval' | 'question'): void {
+    const box = transcriptRef.current
+    if (box) {
+      box.scrollTop = box.scrollHeight
+      stickToBottomRef.current = true
+      setShowJump(false)
+      setHasNewMessage(false)
+    }
+    requestAnimationFrame(() => {
+      if (kind === 'approval') approvalHeadingRef.current?.focus({ preventScroll: true })
+      else questionInputRef.current?.focus({ preventScroll: true })
+    })
+  }
+
+  function openTaskRecord(runId?: string): void {
+    historyReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setHistoryPreset(runId ? { tab: 'tasks', runId } : { tab: 'tasks' })
+    setShowHistory(true)
+    setHistoryAttention(null)
+  }
+
   return (
-    <aside className="agent-panel">
+    <aside className={`agent-panel${hidden ? ' is-dock-hidden' : ''}`}>
       <div className="agent-head">
         <div className="agent-title">
           <strong>AI Agent</strong>
@@ -1958,6 +2769,7 @@ export function AgentPanel({
             <select
               className="agent-select"
               value={providerId}
+              disabled={busy || showHistory}
               onChange={(e) => {
                 const next = e.target.value
                 setProviderId(next)
@@ -1979,7 +2791,7 @@ export function AgentPanel({
               className="agent-select"
               value={sessionId}
               onChange={(e) => setSessionId(e.target.value)}
-              disabled={busy || sshSessions.length === 0}
+              disabled={busy || showHistory || sshSessions.length === 0}
               title={t('目标 SSH 会话')}
             >
               {!sessionId && sshSessions.length > 0 && (
@@ -2014,6 +2826,8 @@ export function AgentPanel({
                 type="button"
                 className="icon-btn agent-history-btn"
                 onClick={() => {
+                  historyReturnFocusRef.current = historyButtonRef.current
+                  setHistoryPreset({ tab: 'conversations' })
                   setShowHistory(true)
                   setHistoryAttention(null)
                 }}
@@ -2077,6 +2891,25 @@ export function AgentPanel({
             <div className="agent-hint agent-history-off">{t('已关闭对话历史保存')}</div>
           )}
 
+          {currentTurn && currentTurn.status === 'running' && currentTurn.progress && (
+            <AgentRunStatusRow
+              runId={currentTurn.runId}
+              status={currentTurn.status}
+              progress={currentTurn.progress}
+              stopReason={currentTurn.stopReason}
+              verification={currentTurn.verification}
+              recordState={currentTurn.recordState}
+              calls={currentTurn.calls}
+              saveHistoryEnabled={saveHistoryEnabled}
+              expired={expiredRunId === currentTurn.runId}
+              onExpire={handleExpire}
+              onRefreshSnapshot={refreshCurrentSnapshot}
+              onGoToRequest={goToRequest}
+              onStop={() => void stopRun()}
+              onViewRecord={() => openTaskRecord(currentTurn.runId)}
+            />
+          )}
+
           <div className="agent-transcript-wrap">
             <div
               className="agent-transcript"
@@ -2128,45 +2961,88 @@ export function AgentPanel({
                   </p>
                 </div>
               )}
-              {visibleMessages.map((m) => (
-                <div
-                  key={m.key}
-                  data-msg-id={m.id}
-                  className={`agent-msg ${m.role === 'user' ? 'user' : 'assistant'} ${m.live ? 'is-live' : ''}`}
-                >
-                  <div className="agent-msg-role">
-                    {m.role === 'user'
-                      ? t('你 · {time}', { time: formatClockTime(m.createdAt) })
-                      : m.role === 'tool'
-                        ? t('工具 · {time}', { time: formatClockTime(m.createdAt) })
-                        : t('Agent · {time}', { time: formatClockTime(m.createdAt) })}
+              {visibleMessages.map((m) =>
+                m.outcomeTurn ? (
+                  <div key={m.key} className="agent-msg assistant agent-archived-outcome">
+                    <TaskResultView
+                      verification={
+                        m.outcomeTurn.verification ?? {
+                          configured: false,
+                          status: 'unverified',
+                          definitions: [],
+                          checks: [],
+                          changeGeneration: 0,
+                          stale: false
+                        }
+                      }
+                      calls={m.outcomeTurn.calls}
+                      attachments={m.outcomeTurn.attachments}
+                      runStatus={m.outcomeTurn.status}
+                      stopReason={m.outcomeTurn.stopReason}
+                      recordState={m.outcomeTurn.recordState}
+                      saveHistoryEnabled={saveHistoryEnabled}
+                      onViewRecord={() => openTaskRecord(m.outcomeTurn!.runId)}
+                    />
                   </div>
-                  {m.role === 'assistant' && m.reasoning && (
-                    <ReasoningBlock text={m.reasoning} streaming={Boolean(m.live)} />
-                  )}
-                  {m.error ? (
-                    <div className="agent-run-error" role="alert">{m.error}</div>
-                  ) : m.role === 'assistant' ? (
-                    <div className="agent-msg-body">
-                      <MarkdownView text={m.content} onFillTerminal={onFillTerminal} />
+                ) : (
+                  <div
+                    key={m.key}
+                    data-msg-id={m.id}
+                    className={`agent-msg ${m.role === 'user' ? 'user' : 'assistant'} ${m.live ? 'is-live' : ''}`}
+                  >
+                    <div className="agent-msg-role">
+                      {m.role === 'user'
+                        ? t('你 · {time}', { time: formatClockTime(m.createdAt) })
+                        : m.role === 'tool'
+                          ? t('工具 · {time}', { time: formatClockTime(m.createdAt) })
+                          : t('Agent · {time}', { time: formatClockTime(m.createdAt) })}
                     </div>
-                  ) : m.role === 'tool' ? (
-                    <pre className="agent-tool-raw mono">{m.content}</pre>
-                  ) : (
-                    <div className="agent-msg-body">{m.content}</div>
-                  )}
-                </div>
-              ))}
-              {activeLive && activeLive.calls.length > 0 && (
-                <div className="agent-live-calls">
-                  {activeLive.calls.map((call) => (
-                    <div key={call.toolCallId} className={`agent-tool-card call-${call.status}`}>
+                    {m.role === 'assistant' && m.reasoning && (
+                      <ReasoningBlock text={m.reasoning} streaming={Boolean(m.live)} />
+                    )}
+                    {m.error ? (
+                      <div className="agent-run-error" role="alert">{m.error}</div>
+                    ) : m.role === 'assistant' ? (
+                      <div className="agent-msg-body">
+                        <MarkdownView text={m.content} onFillTerminal={onFillTerminal} />
+                      </div>
+                    ) : m.role === 'tool' ? (
+                      <pre className="agent-tool-raw mono">{m.content}</pre>
+                    ) : (
+                      <div className="agent-msg-body">{m.content}</div>
+                    )}
+                  </div>
+                )
+              )}
+              {currentTurn && currentTurn.calls.length > 0 && (
+                <details
+                  className="agent-execution-record"
+                  data-testid="agent-execution-record"
+                  key={currentTurn.runId}
+                >
+                  <summary className="agent-execution-summary">
+                    <Icon name="chevron" className="agent-disclosure-icon" />
+                    <span>{t('{count} 项执行记录', { count: currentTurn.calls.length })}</span>
+                    <span className="agent-execution-tail">
+                      {t('修改 {count} 项', { count: executionSummary?.modifications ?? 0 })}
+                    </span>
+                  </summary>
+                  <div className="agent-live-calls">
+                  {currentTurn.calls.map((call, callIndex) => (
+                    <div key={call.toolCallId} className={`agent-tool-card ${outcomeCardClass(call)}`}>
                       <div className="agent-tool-head">
+                        <span className="agent-tool-order mono">#{callIndex + 1}</span>
+                        <span className="agent-tool-label">{t(callActionLabel(call.name))}</span>
                         <span className="agent-tool-name mono">{call.name}</span>
                         <span className={`agent-risk risk-${call.risk}`}>
                           {t('风险 {level}', { level: t(riskLabel[call.risk]) })}
                         </span>
                         <span className="agent-tag">{t(callStatusLabel[call.status])}</span>
+                        {call.outcome && (
+                          <span className={`agent-tag outcome-${call.outcome}`}>
+                            {t(outcomeLabel[call.outcome])}
+                          </span>
+                        )}
                         {call.approval && (
                           <span className="agent-tag">
                             {t('审批方式')}{' '}
@@ -2176,6 +3052,49 @@ export function AgentPanel({
                       </div>
                       <div className="agent-tool-args mono">{prettyArgs(call.arguments)}</div>
                       {call.riskReason && <div className="agent-tool-risk-reason">{call.riskReason}</div>}
+                      {call.name === 'exec_command' && call.outcome && (
+                        <div className="agent-tool-meta mono">
+                          {t('退出码：{code}', {
+                            code: call.exitCode === null || call.exitCode === undefined ? t('未知') : call.exitCode
+                          })}
+                          {call.timedOut ? ` · ${t('命令超时')}` : ''}
+                          {call.truncated ? ` · ${t('输出已截断')}` : ''}
+                          {call.resultUnknown ? ` · ${t('结果未知')}` : ''}
+                        </div>
+                      )}
+                      {call.outcome === 'written' && (
+                        <div className="agent-tool-meta">
+                          {t('写入成功仅表示文件已保存，不代表服务已生效')}
+                        </div>
+                      )}
+                      {call.truncated && call.name !== 'exec_command' && (
+                        <div className="agent-tool-meta">{t('输出已截断，可能不完整')}</div>
+                      )}
+                      {call.pagination && call.pagination.totalPages > 1 && (
+                        <div className="agent-tool-meta">
+                          {t('本次仅显示第 {page}/{total} 页', {
+                            page: call.pagination.page,
+                            total: call.pagination.totalPages
+                          })}
+                        </div>
+                      )}
+                      {(call.stdout !== undefined || call.stderr !== undefined) && (
+                        <details className="agent-tool-streams">
+                          <summary>{t('原始 stdout / stderr')}</summary>
+                          {call.stdout !== undefined && (
+                            <>
+                              <div className="agent-tool-stream-label mono">stdout</div>
+                              <pre className="agent-tool-raw mono">{call.stdout}</pre>
+                            </>
+                          )}
+                          {call.stderr !== undefined && (
+                            <>
+                              <div className="agent-tool-stream-label mono">stderr</div>
+                              <pre className="agent-tool-raw mono">{call.stderr}</pre>
+                            </>
+                          )}
+                        </details>
+                      )}
                       {call.output && <ToolOutput key={call.toolCallId} output={call.output} />}
                       {call.error && <div className="agent-tool-error">{call.error}</div>}
                       {call.suggestion && (
@@ -2183,23 +3102,64 @@ export function AgentPanel({
                           {t('修复建议：{text}', { text: call.suggestion })}
                         </div>
                       )}
+                      {currentTurn && call.output && (
+                        <div className="agent-tool-actions">
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            disabled={attachmentBusy > 0}
+                            onClick={() =>
+                              void captureAttachment(sessionId, {
+                                kind: 'tool_result',
+                                runId: currentTurn.runId,
+                                toolCallId: call.toolCallId
+                              })
+                            }
+                          >
+                            {t('附加到下一次提问')}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
-                </div>
-              )}
-              {activeLive && activeLive.steps.length > 0 && <PlanView steps={activeLive.steps} />}
-              {activeLive?.error && (
-                <div className="agent-run-error">{activeLive.error}</div>
-              )}
-              {activeLive &&
-                activeLive.status !== 'running' &&
-                !streamText &&
-                !activeLive.error &&
-                activeLive.calls.length > 0 && (
-                  <div className="agent-run-finished">
-                    {t('运行结束 · {status}', { status: activeLive.status })}
                   </div>
-                )}
+                </details>
+              )}
+              {currentTurn && currentTurn.steps.length > 0 && (
+                <details className="agent-plan-details" data-testid="agent-plan">
+                  <summary>
+                    {t('计划 · {done}/{total} 已完成', {
+                      done: currentTurn.steps.filter((s) => s.status === 'done').length,
+                      total: currentTurn.steps.length
+                    })}
+                  </summary>
+                  <PlanView steps={currentTurn.steps} />
+                </details>
+              )}
+              {currentTurn?.error && (
+                <div className="agent-run-error">{currentTurn.error}</div>
+              )}
+              {currentTurn && currentTurn.status !== 'running' && (
+                <TaskResultView
+                  verification={
+                    currentTurn.verification ?? {
+                      configured: false,
+                      status: 'unverified',
+                      definitions: [],
+                      checks: [],
+                      changeGeneration: 0,
+                      stale: false
+                    }
+                  }
+                  calls={currentTurn.calls}
+                  attachments={currentTurn.attachments}
+                  runStatus={currentTurn.status}
+                  stopReason={currentTurn.stopReason}
+                  recordState={currentTurn.recordState}
+                  saveHistoryEnabled={saveHistoryEnabled}
+                  onViewRecord={() => openTaskRecord(currentTurn.runId)}
+                />
+              )}
               {historyHasMoreAfter && (
                 <div className="agent-more-row">
                   <button
@@ -2224,15 +3184,37 @@ export function AgentPanel({
             )}
           </div>
 
+          {hasAttentionContent && (
+            <div className="agent-attention" data-testid="agent-attention">
+              {currentTurn &&
+                currentTurn.status === 'running' &&
+                executionSummary &&
+                executionSummary.attention.length > 0 && (
+                  <div className="agent-attention-alert" role="alert">
+                    {executionSummary.attention.map((c) => (
+                      <div key={c.toolCallId} className="agent-result-attention-row">
+                        <strong>{t(callActionLabel(c.name))}</strong>{' '}
+                        <span className={`agent-tag outcome-${c.outcome ?? 'unknown'}`}>
+                          {c.outcome ? t(outcomeLabel[c.outcome]) : t(callStatusLabel[c.status])}
+                        </span>
+                        {c.resultUnknown && <span className="agent-tag">{t('结果未知')}</span>}
+                        {c.timedOut && <span className="agent-tag">{t('超时')}</span>}
+                      </div>
+                    ))}
+                  </div>
+                )}
           {(run?.pendingApproval || activeLive?.pendingApproval) && (() => {
             const req = run?.pendingApproval ?? activeLive?.pendingApproval
             if (!req) return null
             const preview = req.writePreview
             const previewBlocked = Boolean(preview && !preview.canOverwrite)
+            const expiredHere = Boolean(expiredRunId && expiredRunId === (run?.runId ?? activeLive?.runId))
             return (
               <div className="agent-approval">
                 <div className="agent-approval-head">
-                  <strong>{t('需要审批')}</strong>
+                  <strong ref={approvalHeadingRef} tabIndex={-1} className="agent-approval-title">
+                    {t('需要审批')}
+                  </strong>
                   <span className={`agent-risk risk-${req.risk}`}>
                     {t('风险 {level}', { level: t(riskLabel[req.risk]) })}
                   </span>
@@ -2353,6 +3335,7 @@ export function AgentPanel({
                     type="button"
                     className="btn-ghost btn-xs"
                     data-testid="approval-reject"
+                    disabled={expiredHere}
                     onClick={() => void resolveApproval('rejected')}
                   >
                     {t('拒绝')}
@@ -2361,7 +3344,7 @@ export function AgentPanel({
                     type="button"
                     className="btn-danger btn-xs"
                     data-testid="approval-approve"
-                    disabled={(Boolean(req.sensitive) && !sensitiveConfirm) || previewBlocked}
+                    disabled={(Boolean(req.sensitive) && !sensitiveConfirm) || previewBlocked || expiredHere}
                     onClick={() => void resolveApproval('approved')}
                   >
                     {t('允许执行')}
@@ -2386,10 +3369,13 @@ export function AgentPanel({
           {(run?.pendingQuestion || activeLive?.pendingQuestion) && (() => {
             const req = run?.pendingQuestion ?? activeLive?.pendingQuestion
             if (!req) return null
+            const questionExpired = Boolean(
+              expiredRunId && expiredRunId === (run?.runId ?? activeLive?.runId)
+            )
             return (
               <div className="agent-approval">
                 <div className="agent-approval-head">
-                  <strong>{t('Agent 提问')}</strong>
+                  <strong className="agent-approval-title">{t('Agent 提问')}</strong>
                 </div>
                 <div className="agent-approval-reason">{req.question}</div>
                 {req.options.length > 0 && (
@@ -2399,6 +3385,7 @@ export function AgentPanel({
                         key={opt}
                         type="button"
                         className="btn-ghost btn-xs"
+                        disabled={questionExpired}
                         onClick={() => setQuestionAnswer(opt)}
                       >
                         {opt}
@@ -2408,19 +3395,33 @@ export function AgentPanel({
                 )}
                 <div className="agent-question-input">
                   <input
+                    ref={questionInputRef}
                     value={questionAnswer}
                     onChange={(e) => setQuestionAnswer(e.target.value)}
                     placeholder={t('输入回答…')}
                   />
-                  <button type="button" className="btn-primary btn-xs" onClick={() => void submitQuestion()}>
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    disabled={questionExpired}
+                    onClick={() => void submitQuestion()}
+                  >
                     {t('回复')}
                   </button>
                 </div>
               </div>
             )
           })()}
+            </div>
+          )}
 
-          <form className="agent-composer" onSubmit={(e) => void sendPrompt(e)}>
+          <form
+            className={`agent-composer${awaitingApproval ? ' is-condensed' : ''}`}
+            onSubmit={(e) => void sendPrompt(e)}
+          >
+            <div className="agent-approval-input-hint" aria-live="polite">
+              {t('处理此次审批后可继续提问')}
+            </div>
             <div className="agent-quick-chips">
               {QUICK_DIAGNOSTIC_TEMPLATES.map((template) => (
                 <button
@@ -2433,6 +3434,294 @@ export function AgentPanel({
                   {t(template.label)}
                 </button>
               ))}
+            </div>
+            <div
+              className={`agent-attachments${attachments.length === 0 ? ' is-empty' : ''}`}
+              data-testid="agent-attachments"
+            >
+              <div className="agent-attachments-head">
+                <span className="agent-attachments-title">{t('本次材料（附件）')}</span>
+                <span className="agent-attachments-count">
+                  {t('{count}/{max} 项 · {chars} 字符', {
+                    count: attachments.length,
+                    max: AI_ATTACHMENT_LIMITS.maxAttachments,
+                    chars: attachmentTotalChars
+                  })}
+                </span>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={attachmentBusy > 0 || !sessionId}
+                  title={t('显式获取当前终端最近输出作为附件，不自动读取完整缓冲')}
+                  onClick={() => {
+                    if (sessionId) void captureAttachment(sessionId, { kind: 'terminal_recent' })
+                  }}
+                >
+                  {t('附加最近终端输出')}
+                </button>
+                <button
+                  type="button"
+                  className={`btn-ghost btn-xs${verifyEditorOpen ? ' active' : ''}`}
+                  aria-expanded={verifyEditorOpen}
+                  data-testid="agent-verify-toggle"
+                  onClick={() => setVerifyEditorOpen((v) => !v)}
+                >
+                  {t('验收检查设置')}
+                  {verificationChecks.length > 0
+                    ? t(' · 已配置 {count} 项', { count: verificationChecks.length })
+                    : ''}
+                </button>
+                {attachments.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => clearAttachments()}
+                  >
+                    {t('清空')}
+                  </button>
+                )}
+              </div>
+              {attachmentBusy > 0 && (
+                <div className="agent-attachments-loading">{t('正在获取附件材料…')}</div>
+              )}
+              {attachments.length === 0 && (
+                <div className="agent-attachments-empty">
+                  {t('未附加材料（可从终端选区、SFTP、监控快照或工具记录显式附加）')}
+                </div>
+              )}
+              {attachments.map((item) => (
+                <div key={item.id} className="agent-attachment-card" data-attachment-id={item.id}>
+                  <div className="agent-attachment-head">
+                    <strong>{t(AI_ATTACHMENT_KIND_LABELS[item.source.kind])}</strong>
+                    <span className="agent-tag">{item.source.hostName}</span>
+                    <span className="agent-attachment-source" title={item.source.sourceLabel}>
+                      {item.source.sourceLabel}
+                    </span>
+                    <span className="agent-attachment-time">
+                      {t('采集于 {time}', {
+                        time: new Date(item.source.capturedAt).toLocaleString()
+                      })}
+                    </span>
+                    <span className="agent-tag">{t('{count} 字符', { count: item.source.charCount })}</span>
+                    {item.source.truncated && <span className="agent-tag">{t('已截断')}</span>}
+                    {item.source.redacted && <span className="agent-tag">{t('已脱敏')}</span>}
+                    {item.source.monitorStatus && (
+                      <span className="agent-tag">{t('监控状态：{status}', { status: item.source.monitorStatus })}</span>
+                    )}
+                    {Date.now() - item.source.capturedAt > AI_ATTACHMENT_LIMITS.ttlMs && (
+                      <span className="agent-tag">{t('已过期，请刷新或重新附加')}</span>
+                    )}
+                    {item.source.totalPages && item.source.totalPages > 1 && (
+                      <span className="agent-tag">
+                        {t('第 {page}/{total} 页', {
+                          page: item.source.page ?? 1,
+                          total: item.source.totalPages
+                        })}
+                      </span>
+                    )}
+                    {(item.source.kind === 'monitor_snapshot' || item.source.kind === 'file_snippet') && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={attachmentBusy > 0}
+                        title={t('手动刷新会重新读取当前来源；不会自动更新或自动重连')}
+                        onClick={() => {
+                          const original = attachmentInputsRef.current[item.id]
+                          if (!original) return
+                          void captureAttachment(
+                            sessionId,
+                            item.source.kind === 'monitor_snapshot'
+                              ? { ...original, refresh: true }
+                              : { ...original },
+                            { replaceId: item.id }
+                          )
+                        }}
+                      >
+                        {t('刷新')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => removeAttachment(item.id)}
+                    >
+                      {t('删除')}
+                    </button>
+                  </div>
+                  <details className="agent-attachment-preview">
+                    <summary>{t('展开预览（启发式脱敏，不保证清除所有秘密；采集后不会自动更新）')}</summary>
+                    <pre className="mono">{item.preview}</pre>
+                  </details>
+                </div>
+              ))}
+              {sensitivePending && (
+                <div className="agent-sensitive-confirm" role="alert">
+                  <div>{sensitivePending.message}</div>
+                  <div className="agent-sensitive-actions">
+                    <button
+                      type="button"
+                      className="btn-danger btn-xs"
+                      onClick={() => {
+                        const pending = sensitivePending
+                        setSensitivePending(null)
+                        void captureAttachment(pending.input.sessionId ?? sessionId, {
+                          ...pending.input,
+                          sensitiveConfirmed: true
+                        })
+                      }}
+                    >
+                      {t('确认读取敏感文件片段')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => setSensitivePending(null)}
+                    >
+                      {t('取消')}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+            {verifyEditorOpen && (
+              <div className="agent-verify-editor" data-testid="agent-verify-editor">
+                <div className="agent-section-title">
+                  {t('验收检查设置')}
+                  {verificationChecks.length > 0
+                    ? t(' · 已配置 {count} 项', { count: verificationChecks.length })
+                    : t('（未配置，任务状态将为未验证）')}
+                </div>
+                <div className="agent-verify-note">
+                {t(
+                  '只接受本地规则允许的低风险只读检查命令，默认预期退出码 0；Agent 不能新增或修改验收项。未配置时允许正常诊断/执行，最终状态为未验证。'
+                )}
+              </div>
+              {verificationChecks.map((row) => (
+                <div key={row.id} className="agent-verify-row" data-check-id={row.id}>
+                  <span className="mono agent-verify-id">{row.id}</span>
+                  <input
+                    value={row.command}
+                    disabled={running}
+                    placeholder={t('只读检查命令，例如 df -h /')}
+                    aria-label={t('验收检查命令')}
+                    onChange={(e) =>
+                      setVerificationChecks((list) =>
+                        list.map((item) =>
+                          item.id === row.id ? { ...item, command: e.target.value } : item
+                        )
+                      )
+                    }
+                  />
+                  <input
+                    value={row.cwd}
+                    disabled={running}
+                    placeholder={t('执行目录（默认 /）')}
+                    aria-label={t('验收检查执行目录')}
+                    onChange={(e) =>
+                      setVerificationChecks((list) =>
+                        list.map((item) =>
+                          item.id === row.id ? { ...item, cwd: e.target.value } : item
+                        )
+                      )
+                    }
+                  />
+                  <input
+                    className="agent-verify-exit"
+                    value={row.expectedExitCode}
+                    disabled={running}
+                    inputMode="numeric"
+                    placeholder="0"
+                    aria-label={t('预期退出码')}
+                    onChange={(e) =>
+                      setVerificationChecks((list) =>
+                        list.map((item) =>
+                          item.id === row.id ? { ...item, expectedExitCode: e.target.value } : item
+                        )
+                      )
+                    }
+                  />
+                  <input
+                    value={row.expectedOutputContains}
+                    disabled={running}
+                    placeholder={t('字面输出条件（可选）')}
+                    aria-label={t('字面输出条件')}
+                    onChange={(e) =>
+                      setVerificationChecks((list) =>
+                        list.map((item) =>
+                          item.id === row.id
+                            ? { ...item, expectedOutputContains: e.target.value }
+                            : item
+                        )
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    disabled={running}
+                    onClick={() =>
+                      setVerificationChecks((list) => list.filter((item) => item.id !== row.id))
+                    }
+                  >
+                    {t('删除')}
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={running}
+                onClick={() => {
+                  const n = ++verificationCounterRef.current
+                  setVerificationChecks((list) => [
+                    ...list,
+                    {
+                      id: `check-${n}`,
+                      command: '',
+                      cwd: '',
+                      expectedExitCode: '0',
+                      expectedOutputContains: ''
+                    }
+                  ])
+                }}
+              >
+                {t('添加验收项')}
+              </button>
+              </div>
+            )}
+            <div className="agent-send-summary" data-testid="agent-send-summary">
+              <span>
+                {t('目标主机：')}
+                {selectedHost ? `${selectedHost.name} (${selectedHost.host})` : t('未选择')}
+              </span>
+              <span>
+                {t('Provider：')}
+                {selectedProvider ? selectedProvider.name : t('未选择')}
+              </span>
+              <span>
+                {t('模型：')}
+                {selectedProvider ? selectedProvider.model : t('未选择')}
+              </span>
+              {selectedProvider && (
+                <span>{t('接口主机：')}{providerTargetSummary}</span>
+              )}
+              <span>
+                {t('本次材料：{count} 项（{chars} 字符）', {
+                  count: attachments.length,
+                  chars: attachmentTotalChars
+                })}
+              </span>
+              {attachments.length > 0 && (
+                <span className="agent-send-materials">
+                  {t('材料清单：')}
+                  {attachments
+                    .map(
+                      (a) =>
+                        `${t(AI_ATTACHMENT_KIND_LABELS[a.source.kind])} · ${a.source.hostName} · ${a.source.sourceLabel}`
+                    )
+                    .join('；')}
+                </span>
+              )}
             </div>
             <textarea
               ref={textareaRef}
@@ -2464,6 +3753,7 @@ export function AgentPanel({
                 <input
                   type="checkbox"
                   checked={analyzeOnly}
+                  disabled={running}
                   onChange={(e) => setAnalyzeOnly(e.target.checked)}
                 />
                 {t('只分析不执行')}
@@ -2476,7 +3766,7 @@ export function AgentPanel({
                 <button
                   type="submit"
                   className="btn-primary btn-xs"
-                  disabled={starting || !sessionId || !prompt.trim()}
+                  disabled={starting || attachmentBusy > 0 || !sessionId || !prompt.trim()}
                 >
                   {starting ? t('发送中…') : t('发送')}
                 </button>
@@ -2495,6 +3785,15 @@ export function AgentPanel({
           saveHistoryEnabled={saveHistoryEnabled}
           locked={locked}
           lockReason={lockReason}
+          initialTab={historyPreset?.tab ?? 'conversations'}
+          initialRunId={historyPreset?.runId}
+          attentionProgress={
+            activeLive?.status === 'running'
+              ? activeLive.progress ?? run?.progress ?? null
+              : run?.status === 'running'
+                ? run?.progress ?? null
+                : null
+          }
           attention={
             historyAttention ??
             (activeLive?.pendingApproval || run?.pendingApproval
@@ -2505,9 +3804,17 @@ export function AgentPanel({
           }
           onClose={(focusInput) => {
             setShowHistory(false)
+            setHistoryPreset(null)
+            if (sessionId && (run?.status === 'running' || activeLive?.status === 'running')) {
+              refreshCurrentSnapshot()
+            }
             requestAnimationFrame(() => {
               if (focusInput && !locked) textareaRef.current?.focus()
-              else historyButtonRef.current?.focus({ preventScroll: true })
+              else {
+                const trigger = historyReturnFocusRef.current
+                const target = trigger?.isConnected ? trigger : historyButtonRef.current
+                target?.focus({ preventScroll: true })
+              }
             })
           }}
           onContinue={(target) => handleHistoryContinue(target)}

@@ -1,16 +1,39 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { changedSftpTargets } from '@shared/sftpTargets'
 import type {
   ConflictAction,
   ConflictPolicy,
   ConflictRequest,
   ConnectionState,
   SessionRecord,
+  SftpBookmark,
   SftpEntry,
   SftpListing,
   TransferItem
 } from '@shared/types'
 import { SftpFileEditor } from './SftpFileEditor'
+import { SftpBookmarksPanel, type BookmarkOpenOutcome } from './SftpBookmarksPanel'
 import { PanelResizer } from './PanelResizer'
+import { Icon } from './Icons'
+import {
+  filterExistingSelection,
+  normalizeRemotePath,
+  remoteBreadcrumbs,
+  rememberScroll,
+  restoreSftpSessionView,
+  saveSftpSessionView,
+  sftpSessionReadPath,
+  sftpRemoteLoadBlockReason,
+  sftpRefreshResultIsCurrent,
+  bookmarkJumpResultIsCurrent,
+  scrollForPath,
+  sftpGoBack,
+  sftpNavigate,
+  type SftpNavState,
+  type SftpScrollMemory,
+  type SftpSessionView
+} from '../workspace/sftpView'
+import { summarizeTransfers, type TransferSummary } from '../workspace/dockLayout'
 import {
   SFTP_SPLIT_DEFAULT,
   SFTP_SPLIT_DIVIDER,
@@ -35,8 +58,21 @@ interface SftpPanelProps {
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
   onEditorDirtyChange?: (dirty: boolean) => void
+  /** Explicit user action from the remote editor: attach a line range (or whole file) to the Agent. */
+  onAttachFileSnippet?: (
+    sessionId: string,
+    path: string,
+    startLine?: number,
+    endLine?: number
+  ) => void
   /** Resolved drawer height in pixels (0 keeps the CSS fallback). */
   height?: number
+  /** Hidden but still mounted so per-session state and background transfers survive tool switching. */
+  hidden?: boolean
+  /** Incremented by the bottom tool area to reveal the transfer queue. */
+  queueOpenRequest?: number
+  /** Reports active/failed transfer counts for the always-visible tool entry. */
+  onTransferSummary?: (summary: TransferSummary) => void
 }
 
 interface ContextMenuState {
@@ -103,9 +139,15 @@ interface BrowserProps {
   selected: Set<string>
   showHidden: boolean
   disabled: boolean
+  canBack: boolean
+  scrollScope: string
+  scrollMemory: SftpScrollMemory
+  onRememberScroll: (key: string, top: number) => void
   onPathSubmit: (path: string) => void
   onNavigate: (path: string) => void
+  onBack: () => void
   onRefresh: () => void
+  listFocusRef?: React.RefObject<HTMLDivElement | null>
   onToggleSelect: (path: string, mode: 'single' | 'toggle' | 'range') => void
   onDropPaths?: (paths: string[], targetDir: string, draggedSide: 'local' | 'remote') => void
   onDropFiles?: (files: File[], targetDir: string) => void
@@ -122,8 +164,13 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
     selected,
     showHidden,
     disabled,
+    canBack,
+    scrollScope,
+    scrollMemory,
+    onRememberScroll,
     onPathSubmit,
     onNavigate,
+    onBack,
     onRefresh,
     onToggleSelect,
     onDropPaths,
@@ -134,15 +181,15 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
   const [pathInput, setPathInput] = useState('')
   const [activeDir, setActiveDir] = useState('')
   const [dropActive, setDropActive] = useState(false)
-  const listRef = useRef<HTMLDivElement | null>(null)
+  const ownListRef = useRef<HTMLDivElement | null>(null)
+  const listRef = props.listFocusRef ?? ownListRef
   const [scrollbarWidth, setScrollbarWidth] = useState(0)
 
   useEffect(() => {
-    if (listing) {
-      setPathInput(listing.path)
-      setActiveDir('')
-    }
-  }, [listing])
+    if (loading) return
+    setPathInput(listing?.path ?? '')
+    setActiveDir('')
+  }, [scrollScope, listing?.path, loading])
 
   // Reserve the list scrollbar's width in the header so columns stay aligned
   // whether or not each pane currently overflows vertically.
@@ -165,6 +212,18 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
     if (showHidden) return listing.entries
     return listing.entries.filter((e) => !e.name.startsWith('.'))
   }, [listing, showHidden])
+
+  // Restore the remembered scroll position when a directory (re)opens.
+  const scrollKey = `${scrollScope}:${listing?.path ?? ''}`
+  const scrollKeyRef = useRef(scrollKey)
+  scrollKeyRef.current = scrollKey
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!list) return
+    list.scrollTop = scrollForPath(scrollMemory, scrollKey)
+    // Only restore when the visible directory or scope changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scrollKey, entries.length])
 
   function effectiveTargetDir(): string {
     if (!listing) return ''
@@ -211,6 +270,8 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
   }
 
   const title = side === 'local' ? t('本地') : t('远端')
+  const path = listing?.path ?? ''
+  const breadcrumbs = side === 'remote' ? remoteBreadcrumbs(path || '/') : []
 
   return (
     <div
@@ -222,36 +283,78 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
     >
       <div className="sftp-pane-head">
         <span className="sftp-side-tag">{title}</span>
-        <form
-          className="sftp-path-form"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (pathInput.trim()) onPathSubmit(pathInput.trim())
-          }}
-        >
+        <div className="sftp-nav">
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn sftp-nav-btn"
+            disabled={disabled || !canBack}
+            title={t('返回上一目录')}
+            aria-label={t('返回上一目录')}
+            onClick={onBack}
+          >
+            <Icon name="back" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn sftp-nav-btn"
             disabled={disabled || !listing?.parent}
             title={t('上一级')}
+            aria-label={t('上一级')}
             onClick={() => listing?.parent && onNavigate(listing.parent)}
           >
-            ↑
+            <Icon name="up" />
           </button>
-          <input
-            className="sftp-path-input mono"
-            value={pathInput}
+          <form
+            className="sftp-path-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (pathInput.trim()) onPathSubmit(pathInput.trim())
+            }}
+          >
+            <input
+              className="sftp-path-input mono"
+              value={pathInput}
+              disabled={disabled}
+              onChange={(e) => setPathInput(e.target.value)}
+              aria-label={`${title} ${t('路径')}`}
+            />
+            <button type="submit" className="icon-btn" disabled={disabled} title={t('前往路径')}>
+              {t('跳转')}
+            </button>
+          </form>
+          <button
+            type="button"
+            className="icon-btn sftp-nav-btn"
             disabled={disabled}
-            onChange={(e) => setPathInput(e.target.value)}
-            aria-label={`${title} ${t('路径')}`}
-          />
-          <button type="submit" className="icon-btn" disabled={disabled} title={t('前往路径')}>
-            {t('跳转')}
+            title={t('刷新')}
+            aria-label={t('刷新')}
+            onClick={onRefresh}
+          >
+            <Icon name="refresh" />
           </button>
-          <button type="button" className="icon-btn" disabled={disabled} title={t('刷新')} onClick={onRefresh}>
-            {t('刷新')}
-          </button>
-        </form>
+        </div>
+        {breadcrumbs.length > 0 && (
+          <nav className="sftp-breadcrumbs" aria-label={`${title} ${t('当前路径')}`}>
+            {breadcrumbs.map((crumb, index) => (
+              <span key={crumb.path} className="sftp-crumb-wrap">
+                {index > 0 && (
+                  <span className="sftp-crumb-sep" aria-hidden="true">
+                    /
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="sftp-crumb"
+                  disabled={disabled}
+                  title={crumb.path}
+                  onClick={() => onNavigate(crumb.path)}
+                >
+                  {crumb.label}
+                </button>
+              </span>
+            ))}
+          </nav>
+        )}
       </div>
       <div className="sftp-columns mono">
         <span>{t('名称')}</span>
@@ -261,6 +364,11 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
       <div
         className="sftp-list"
         ref={listRef}
+        tabIndex={-1}
+        role="listbox"
+        aria-multiselectable="true"
+        aria-label={`${title} ${t('文件列表')}`}
+        onScroll={(e) => onRememberScroll(scrollKeyRef.current, e.currentTarget.scrollTop)}
         onContextMenu={(e) => {
           e.preventDefault()
           onEntryContextMenu?.(e, null)
@@ -285,6 +393,9 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
                   isDropTarget ? 'is-drop-target' : ''
                 }`}
                 draggable={!disabled}
+                role="option"
+                aria-selected={isSelected}
+                tabIndex={0}
                 title={`${entry.path}\n${t('大小')}: ${sizeText} · ${t('修改时间')}: ${timeText}`}
                 aria-label={`${entry.name}，${t('大小')}: ${sizeText}，${t('修改时间')}: ${timeText}，${entry.path}`}
                 onClick={(e) => {
@@ -296,6 +407,29 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
                   if (entry.isDirectory) onNavigate(entry.path)
                   else onOpenEntry?.(entry)
                 }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (entry.isDirectory) onNavigate(entry.path)
+                    else onOpenEntry?.(entry)
+                  } else if (e.key === ' ') {
+                    e.preventDefault()
+                    onToggleSelect(entry.path, e.ctrlKey || e.metaKey ? 'toggle' : 'single')
+                  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    const sibling =
+                      e.key === 'ArrowDown'
+                        ? (e.currentTarget.nextElementSibling as HTMLElement | null)
+                        : (e.currentTarget.previousElementSibling as HTMLElement | null)
+                    const row = sibling?.closest<HTMLElement>('.sftp-row')
+                    if (row) {
+                      row.focus()
+                      const nextPath = row.dataset.path
+                      if (nextPath) onToggleSelect(nextPath, 'single')
+                    }
+                  }
+                }}
+                data-path={entry.path}
                 onContextMenu={(e) => {
                   e.preventDefault()
                   e.stopPropagation()
@@ -321,7 +455,10 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
                 }}
               >
                 <span className="sftp-name">
-                  <span className="sftp-icon">{entry.isDirectory ? '▸' : '·'}</span>
+                  <Icon
+                    name={entry.isDirectory ? 'folder' : 'file'}
+                    className={`sftp-icon ${entry.isDirectory ? 'is-folder' : 'is-file'}`}
+                  />
                   <span className="sftp-name-text">{entry.name}</span>
                   {entry.isSymlink && <span className="sftp-tag">LNK</span>}
                 </span>
@@ -330,6 +467,11 @@ function FileBrowser(props: BrowserProps): React.JSX.Element {
               </div>
             )
           })}
+      </div>
+      <div className="sftp-pane-foot">
+        <span>{t('{count} 项', { count: entries.length })}</span>
+        <span className="sftp-foot-hint">{t('单击选择 · 双击或 Enter 打开')}</span>
+        <span>{selected.size > 0 ? t('已选 {count} 项', { count: selected.size }) : t('未选择')}</span>
       </div>
     </div>
   )
@@ -412,7 +554,11 @@ export function SftpPanel({
   onClose,
   onNotice,
   onEditorDirtyChange,
-  height = 0
+  onAttachFileSnippet,
+  height = 0,
+  hidden = false,
+  queueOpenRequest = 0,
+  onTransferSummary
 }: SftpPanelProps): React.JSX.Element {
   useLanguage()
   const sshSessions = useMemo(() => sessions.filter((s) => s.type === 'ssh'), [sessions])
@@ -421,16 +567,37 @@ export function SftpPanel({
   const [showHidden, setShowHidden] = useState(false)
 
   const [localListing, setLocalListing] = useState<SftpListing | null>(null)
+  const localListingRef = useRef(localListing)
+  localListingRef.current = localListing
   const [localLoading, setLocalLoading] = useState(false)
   const [localError, setLocalError] = useState('')
   const [localSelected, setLocalSelected] = useState<Set<string>>(new Set())
+  const localSelectedRef = useRef(localSelected)
+  localSelectedRef.current = localSelected
 
   const [remoteResult, setRemoteResult] = useState<{ id: string; listing: SftpListing } | null>(null)
   const remoteListing = remoteResult?.id === sessionId ? remoteResult.listing : null
   const remoteRequest = useRef(0)
+  const manualRead = useRef<number | null>(null)
   const [remoteLoading, setRemoteLoading] = useState(false)
   const [remoteError, setRemoteError] = useState('')
   const [remoteSelected, setRemoteSelected] = useState<Set<string>>(new Set())
+  const remoteSelectedRef = useRef(remoteSelected)
+  remoteSelectedRef.current = remoteSelected
+  const [localNav, setLocalNav] = useState<SftpNavState>(() => ({ path: '/', history: [] }))
+  const localNavRef = useRef(localNav)
+  localNavRef.current = localNav
+  const [remoteNav, setRemoteNav] = useState<SftpNavState>(() => ({ path: '/', history: [] }))
+  const remoteNavRef = useRef(remoteNav)
+  remoteNavRef.current = remoteNav
+  const scrollMemoryRef = useRef<SftpScrollMemory>({})
+  const remoteViewsRef = useRef<Record<string, SftpSessionView>>({})
+  const previousSessionsRef = useRef(sshSessions)
+  const pendingRemoteSelectionRef = useRef<Record<string, string[] | null>>({})
+  const activeRemoteSessionRef = useRef('')
+  const invalidatedCwds = useRef(new Map<string, string>())
+  const followedCwd = remoteCwdBySession?.[sessionId]
+  const lastPathTargetRef = useRef<typeof menuTarget>(null)
 
   const [transfers, setTransfers] = useState<TransferItem[]>([])
   const [conflicts, setConflicts] = useState<ConflictRequest[]>([])
@@ -441,8 +608,31 @@ export function SftpPanel({
   const [promptValue, setPromptValue] = useState('')
   const [promptError, setPromptError] = useState('')
   const [promptBusy, setPromptBusy] = useState(false)
-  const [editorPath, setEditorPath] = useState<string | null>(null)
+  const [editor, setEditor] = useState<{ sessionId: string; path: string; detached?: boolean } | null>(null)
+  const editorDirty = useRef(false)
+  const handleEditorDirty = useCallback((dirty: boolean) => {
+    editorDirty.current = dirty
+    onEditorDirtyChange?.(dirty)
+  }, [onEditorDirtyChange])
   const lastFollowedCwdRef = useRef<string>('')
+  const localRequest = useRef(0)
+  const [bookmarksOpen, setBookmarksOpen] = useState(false)
+  const [bookmarkOpening, setBookmarkOpening] = useState(false)
+  const bookmarkButtonRef = useRef<HTMLButtonElement>(null)
+  const remoteListRef = useRef<HTMLDivElement>(null)
+  const bookmarkOpeningRef = useRef(false)
+  const bookmarkSeqRef = useRef(0)
+  const [followPaused, setFollowPaused] = useState(false)
+  const stateRef = useRef(states)
+  stateRef.current = states
+  const hiddenRef = useRef(hidden)
+  hiddenRef.current = hidden
+  const localLoadedRef = useRef(false)
+  const explicitConnectRef = useRef<string | null>(null)
+  const transferRefreshTimer = useRef<number | null>(null)
+  const transferRefreshSeq = useRef(0)
+  const [transferRefreshPending, setTransferRefreshPending] = useState(false)
+  const currentSessionState = sessionId ? states[sessionId] ?? 'disconnected' : 'disconnected'
 
   // Local/remote split width preferences are independent from the drawer height.
   const [splitRatio, setSplitRatio] = useState(() => readSftpSplitRatio())
@@ -577,6 +767,25 @@ export function SftpPanel({
     [onNotice]
   )
 
+  /** Any manual navigation or session change invalidates an in-flight bookmark jump. */
+  const cancelBookmarkJump = useCallback((): void => {
+    bookmarkSeqRef.current += 1
+    if (bookmarkOpeningRef.current) {
+      bookmarkOpeningRef.current = false
+      setBookmarkOpening(false)
+    }
+  }, [])
+
+  const closeBookmarks = useCallback((): void => {
+    cancelBookmarkJump()
+    setBookmarksOpen(false)
+  }, [cancelBookmarkJump])
+
+  function dismissBookmarks(): void {
+    closeBookmarks()
+    bookmarkButtonRef.current?.focus()
+  }
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -588,13 +797,60 @@ export function SftpPanel({
     () => new Set(pendingOnlySessionIds ?? []),
     [pendingOnlySessionIds]
   )
+  const pendingOnlySetRef = useRef(pendingOnlySet)
+  pendingOnlySetRef.current = pendingOnlySet
   const pendingOnlySelected = Boolean(sessionId && pendingOnlySet.has(sessionId))
+
+  useLayoutEffect(() => {
+    for (const [id, path] of invalidatedCwds.current) {
+      if (remoteCwdBySession?.[id] !== path) invalidatedCwds.current.delete(id)
+    }
+  }, [remoteCwdBySession])
+
+  // Session IDs survive edits/imports. A new host must never inherit a path
+  // from the previous host, including a cached view in a collapsed drawer.
+  useLayoutEffect(() => {
+    const changed = changedSftpTargets(previousSessionsRef.current, sshSessions)
+    previousSessionsRef.current = sshSessions
+    if (!changed.size) return
+    for (const id of changed) {
+      delete remoteViewsRef.current[id]
+      delete pendingRemoteSelectionRef.current[id]
+      const cwd = remoteCwdBySession?.[id]
+      if (cwd) invalidatedCwds.current.set(id, cwd)
+    }
+    if (menuTarget?.path && changed.has(menuTarget.id)) lastPathTargetRef.current = menuTarget
+    setEditor((prev) => prev && changed.has(prev.sessionId) ? { ...prev, detached: true } : prev)
+    for (const key of Object.keys(scrollMemoryRef.current)) {
+      if (key.startsWith('remote:') && changed.has(key.split(':', 2)[1])) {
+        delete scrollMemoryRef.current[key]
+      }
+    }
+    if (!changed.has(activeRemoteSessionRef.current)) return
+    activeRemoteSessionRef.current = ''
+    explicitConnectRef.current = null
+    remoteRequest.current += 1
+    remoteNavRef.current = { path: '/', history: [] }
+    pathsRef.current.remote = undefined
+    remoteAnchorRef.current = null
+    lastFollowedCwdRef.current = ''
+    closeBookmarks()
+    setRemoteNav(remoteNavRef.current)
+    setRemoteResult(null)
+    setRemoteSelected(new Set())
+    setRemoteError('')
+    setRemoteLoading(false)
+    setContextMenu(null)
+    setPrompt(null)
+    setFollowPaused(false)
+  }, [sshSessions, closeBookmarks])
 
   // A menu request selects once. Subsequent manual choices survive list refreshes and editor close.
   const previousTarget = useRef<typeof menuTarget>(undefined)
   const previousPane = useRef<string | null>(null)
   useEffect(() => {
-    if (editorPath || prompt) return
+    if (hidden) return
+    if (editor || prompt) return
     const requested = menuTarget !== previousTarget.current ? menuTarget?.id : undefined
     const next = requested ?? (preferredSessionId !== previousPane.current ? preferredSessionId : null)
     previousTarget.current = menuTarget
@@ -615,70 +871,208 @@ export function SftpPanel({
           : sshSessions[0])
       setSessionId(preferredSessionId || menuTarget ? '' : fallback?.id ?? '')
     }
-  }, [sshSessions, sessionId, preferredSessionId, menuTarget, editorPath, prompt, pendingOnlySet, states])
+  }, [sshSessions, sessionId, preferredSessionId, menuTarget, editor, prompt, pendingOnlySet, states, hidden])
 
   const loadLocal = useCallback(
     async (target?: string) => {
+      const request = ++localRequest.current
+      const previousPath = localListingRef.current?.path
       setLocalLoading(true)
       setLocalError('')
       const res = await window.remoteApi.sftp.listLocal(target)
-      if (!mountedRef.current) return
+      if (!mountedRef.current || request !== localRequest.current) return
       setLocalLoading(false)
       if (!res.ok) {
         setLocalError(res.error)
         return
       }
       setLocalListing(res.data)
-      setLocalSelected(new Set())
+      const existingPaths = res.data.entries.map((entry) => entry.path)
+      const keepSelection = res.data.path === previousPath ? [...localSelectedRef.current] : []
+      setLocalSelected(new Set(filterExistingSelection(keepSelection, existingPaths)))
       localAnchorRef.current = null
+      setLocalNav((prev) => (prev.path === res.data.path ? prev : { ...prev, path: res.data.path }))
     },
     []
   )
 
   const loadRemote = useCallback(
-    async (target?: string, sid?: string) => {
+    async (target?: string, sid?: string, options?: { allowConnect?: boolean }) => {
       const useSession = sid ?? pathsRef.current.sessionId
       if (useSession !== pathsRef.current.sessionId) return
       const request = ++remoteRequest.current
       if (!useSession) {
-        setRemoteResult(null)
-        setRemoteError(t('请先选择一个 SSH 会话'))
+        if (!hiddenRef.current) {
+          setRemoteResult(null)
+          setRemoteError('')
+        }
         return
       }
-      if (pendingOnlySet.has(useSession)) {
-        setRemoteResult(null)
+      const blockReason = sftpRemoteLoadBlockReason({
+        hidden: hiddenRef.current,
+        pendingOnly: pendingOnlySetRef.current.has(useSession),
+        connected: stateRef.current[useSession] === 'connected',
+        allowConnect: options?.allowConnect === true
+      })
+      if (blockReason) {
         setRemoteLoading(false)
-        setRemoteError(t('该窗格待连接，请先点击“连接此窗格”后再浏览远程文件'))
         return
       }
+      const previousPath = pathsRef.current.remote
       setRemoteLoading(true)
       setRemoteError('')
-      const res = await window.remoteApi.sftp.listRemote(useSession, target)
-      if (!mountedRef.current || useSession !== pathsRef.current.sessionId || request !== remoteRequest.current) return
+      const allowConnect = options?.allowConnect === true
+      if (allowConnect) manualRead.current = request
+      const res = await window.remoteApi.sftp.listRemote(useSession, target, allowConnect)
+        .catch(() => ({ ok: false as const, error: t('读取远端目录失败，请重试') }))
+      if (manualRead.current === request) manualRead.current = null
+      if (
+        !mountedRef.current ||
+        hiddenRef.current ||
+        useSession !== pathsRef.current.sessionId ||
+        request !== remoteRequest.current
+      ) {
+        return
+      }
       setRemoteLoading(false)
       if (!res.ok) {
         setRemoteResult(null)
         setRemoteError(res.error)
         return
       }
+      setRemoteError('')
       setRemoteResult({ id: useSession, listing: res.data })
-      setRemoteSelected(new Set())
+      const existingPaths = res.data.entries.map((entry) => entry.path)
+      const pendingSelection = pendingRemoteSelectionRef.current[useSession]
+      pendingRemoteSelectionRef.current[useSession] = null
+      const keepSelection = pendingSelection
+        ? pendingSelection
+        : res.data.path === previousPath
+          ? [...remoteSelectedRef.current]
+          : []
+      setRemoteSelected(new Set(filterExistingSelection(keepSelection, existingPaths)))
       remoteAnchorRef.current = null
+      setRemoteNav((prev) =>
+        prev.path === res.data.path ? prev : { ...prev, path: res.data.path }
+      )
     },
-    [pendingOnlySet]
+    []
   )
 
-  // Initial load: transfers snapshot, listeners, and local home directory.
+  // Refresh in place. Entering the foreground loading state unmounts the
+  // focused rows and resets both scroll offsets, even on a same-path refresh.
+  useEffect(() => {
+    if (!transferRefreshPending || hidden || bookmarkOpening || localLoading || remoteLoading) return
+    setTransferRefreshPending(false)
+    const cur = pathsRef.current
+    transferRefreshSeq.current += 1
+    const refresh = async (side: 'local' | 'remote'): Promise<void> => {
+      const target = () => ({
+        sessionId: pathsRef.current.sessionId,
+        path: pathsRef.current[side],
+        refreshSeq: transferRefreshSeq.current,
+        jumpSeq: bookmarkSeqRef.current,
+        readSeq: side === 'local' ? localRequest.current : remoteRequest.current
+      })
+      const start = target()
+      if (!start.path) return
+      const result = await (side === 'local'
+        ? window.remoteApi.sftp.listLocal(start.path)
+        : window.remoteApi.sftp.listRemote(start.sessionId, start.path, false)
+      ).catch(() => null)
+      if (!mountedRef.current || hiddenRef.current || !sftpRefreshResultIsCurrent(start, target())) return
+      if (!result?.ok || result.data.path !== start.path) {
+        notify(t('目录自动刷新失败，已保留原列表，请手动刷新'), 'error')
+        return
+      }
+      const listing = result.data
+      const paths = listing.entries.map((entry) => entry.path)
+      const keepSelection = (prev: Set<string>): Set<string> =>
+        new Set(filterExistingSelection([...prev], paths))
+      if (side === 'local') {
+        setLocalListing(listing)
+        setLocalSelected(keepSelection)
+      } else {
+        setRemoteResult({ id: start.sessionId, listing })
+        setRemoteSelected(keepSelection)
+      }
+    }
+    void refresh('local')
+    if (
+      cur.sessionId &&
+      stateRef.current[cur.sessionId] === 'connected' &&
+      !pendingOnlySetRef.current.has(cur.sessionId)
+    ) {
+      void refresh('remote')
+    }
+  }, [transferRefreshPending, hidden, bookmarkOpening, localLoading, remoteLoading, notify])
+
+  const scheduleTransferRefresh = useCallback((): void => {
+    if (transferRefreshTimer.current !== null) return
+    transferRefreshTimer.current = window.setTimeout(() => {
+      transferRefreshTimer.current = null
+      if (mountedRef.current && !hiddenRef.current) setTransferRefreshPending(true)
+    }, 120)
+  }, [])
+
+  const navigateLocal = useCallback(
+    (path: string) => {
+      cancelBookmarkJump()
+      setLocalNav((prev) =>
+        prev.path === path
+          ? prev
+          : { path, history: [...prev.history, prev.path].slice(-50) }
+      )
+      void loadLocal(path)
+    },
+    [loadLocal, cancelBookmarkJump]
+  )
+
+  const backLocal = useCallback(() => {
+    const res = sftpGoBack(localNavRef.current)
+    if (!res.path) return
+    cancelBookmarkJump()
+    setLocalNav(res.state)
+    void loadLocal(res.path)
+  }, [loadLocal, cancelBookmarkJump])
+
+  const navigateRemote = useCallback(
+    (path: string) => {
+      const sid = pathsRef.current.sessionId
+      if (!sid) return
+      cancelBookmarkJump()
+      setRemoteNav((prev) => sftpNavigate(prev, path))
+      void loadRemote(path, sid, { allowConnect: true })
+    },
+    [loadRemote, cancelBookmarkJump]
+  )
+
+  const backRemote = useCallback(() => {
+    const sid = pathsRef.current.sessionId
+    if (!sid) return
+    const res = sftpGoBack(remoteNavRef.current)
+    if (!res.path) return
+    cancelBookmarkJump()
+    setRemoteNav(res.state)
+    void loadRemote(res.path, sid, { allowConnect: true })
+  }, [loadRemote, cancelBookmarkJump])
+
+  const rememberScrollFor = useCallback((key: string, top: number) => {
+    scrollMemoryRef.current = rememberScroll(scrollMemoryRef.current, key, top)
+  }, [])
+
+  // Initial load: transfers snapshot and listeners. Local/remote listings load
+  // only when the panel becomes visible; a hidden panel never dials SSH.
   useEffect(() => {
     void window.remoteApi.sftp.openPanel().then((res) => {
       if (!mountedRef.current || !res.ok) return
+      if (res.data.conflicts.length > 0) closeBookmarks()
       setTransfers(res.data.transfers)
       setConflicts(res.data.conflicts)
       for (const t of res.data.transfers) {
         if (t.state === 'completed') completedSeenRef.current.add(t.id)
       }
     })
-    void loadLocal()
     const offTransfer = window.remoteApi.sftp.onTransfer((item) => {
       if (!mountedRef.current) return
       setTransfers((prev) => {
@@ -690,14 +1084,14 @@ export function SftpPanel({
       })
       if (item.state === 'completed' && !completedSeenRef.current.has(item.id)) {
         completedSeenRef.current.add(item.id)
-        const cur = pathsRef.current
-        void loadLocal(cur.local)
-        if (cur.sessionId) void loadRemote(cur.remote, cur.sessionId)
+        if (!hiddenRef.current && item.sessionId === pathsRef.current.sessionId) scheduleTransferRefresh()
       }
     })
     const offConflict = window.remoteApi.sftp.onConflict((event) => {
       if (!mountedRef.current) return
       if (event.kind === 'open' && event.request) {
+        // Revoke the jump before a directory response can race the dialog render.
+        closeBookmarks()
         const request = event.request
         setConflicts((prev) =>
           prev.some((c) => c.requestId === request.requestId) ? prev : [...prev, request]
@@ -710,51 +1104,306 @@ export function SftpPanel({
       offTransfer()
       offConflict()
     }
-  }, [loadLocal, loadRemote, pendingOnlySet])
+  }, [scheduleTransferRefresh, closeBookmarks])
 
-  // Load/refresh remote listing whenever the chosen session changes.
+  useEffect(
+    () => () => {
+      if (transferRefreshTimer.current !== null) {
+        window.clearTimeout(transferRefreshTimer.current)
+        transferRefreshTimer.current = null
+      }
+    },
+    []
+  )
+
+  // Load the local home directory lazily on first visibility (never remote).
   useEffect(() => {
-    setRemoteResult(null)
-    setRemoteSelected(new Set())
-    setContextMenu(null)
-    remoteAnchorRef.current = null
-    if (!sessionId) {
+    if (hidden || localLoadedRef.current) return
+    localLoadedRef.current = true
+    void loadLocal()
+  }, [hidden, loadLocal])
+
+  // Load/refresh remote listing whenever the chosen session changes, keeping
+  // each host's directory, history, selection and scroll state. Refs keep this
+  // effect keyed only to the selected session, so OSC 7 updates do not reset it.
+  const followCwdRef = useRef(followCwd)
+  followCwdRef.current = followCwd
+  const followedCwdRef = useRef(followedCwd)
+  followedCwdRef.current = followedCwd
+  const loadRemoteRef = useRef(loadRemote)
+  loadRemoteRef.current = loadRemote
+  const sessionPendingOnly = pendingOnlySelected
+  const agentPathPending = Boolean(
+    menuTarget?.path && menuTarget.id === sessionId && menuTarget !== lastPathTargetRef.current
+  )
+  useEffect(() => {
+    if (hidden) return
+    const previous = activeRemoteSessionRef.current
+    const switching = previous !== sessionId
+    const allowConnect = explicitConnectRef.current === sessionId
+    explicitConnectRef.current = null
+    if (switching) {
+      // Only cache a directory that this host actually returned. In particular,
+      // visiting a pending pane must not copy the preceding host's navigation.
+      if (previous && remoteResult?.id === previous) {
+        const path = remoteResult.listing.path
+        remoteViewsRef.current = saveSftpSessionView(remoteViewsRef.current, previous, {
+          path,
+          history: remoteNavRef.current.history,
+          selected: [...remoteSelectedRef.current],
+          scrollTop: scrollForPath(scrollMemoryRef.current, `remote:${previous}:${path}`)
+        })
+      }
+      activeRemoteSessionRef.current = sessionId
+      remoteRequest.current += 1
+      const restored = restoreSftpSessionView(remoteViewsRef.current, sessionId)
+      remoteNavRef.current = { path: restored.path, history: restored.history }
+      setRemoteNav(remoteNavRef.current)
+      setRemoteResult(null)
+      setRemoteError('')
+      setRemoteSelected(new Set())
+      setContextMenu(null)
+      remoteAnchorRef.current = null
+      pendingRemoteSelectionRef.current[sessionId] = restored.selected.length ? restored.selected : null
+      const scrollKey = `remote:${sessionId}:${restored.path}`
+      if (restored.scrollTop && !scrollMemoryRef.current[scrollKey]) {
+        scrollMemoryRef.current = rememberScroll(scrollMemoryRef.current, scrollKey, restored.scrollTop)
+      }
+      // Don't immediately override a restored directory with an old OSC 7 path.
+      const cwd = followedCwdRef.current
+      lastFollowedCwdRef.current = remoteViewsRef.current[sessionId] && cwd && followCwdRef.current
+        ? `${sessionId}:${cwd}`
+        : ''
+    }
+    if (!sessionId || sessionPendingOnly) {
       setRemoteLoading(false)
       return
     }
-    lastFollowedCwdRef.current = ''
-    if (pendingOnlySet.has(sessionId)) {
+    if (agentPathPending) return
+    // Standalone browsing temporarily acquires SSH. Its own connecting,
+    // connected and disconnected events must not supersede the user's read.
+    if (!switching && manualRead.current === remoteRequest.current) return
+    if (currentSessionState !== 'connected' && !allowConnect) {
       setRemoteLoading(false)
-      setRemoteError(t('该窗格待连接，请先点击“连接此窗格”后再浏览远程文件'))
       return
     }
-    void loadRemote(undefined, sessionId)
-  }, [sessionId, loadRemote, pendingOnlySet])
+    // An unvisited session starts at its own home, including after manual connect.
+    const target = sftpSessionReadPath(sessionId, switching ? null : remoteResult, remoteViewsRef.current)
+    void loadRemoteRef.current(target, sessionId, { allowConnect })
+  }, [sessionId, sessionPendingOnly, hidden, currentSessionState])
 
   // Manual handling entry: open a specific remote file in the editor once per request.
-  const lastPathTargetRef = useRef<{ id: string; path?: string } | null>(null)
-  useEffect(() => {
-    if (!menuTarget || !menuTarget.path) return
+  useLayoutEffect(() => {
+    if (hidden || !menuTarget?.path) return
     if (menuTarget === lastPathTargetRef.current) return
     if (!sshSessions.some((s) => s.id === menuTarget.id)) return
-    lastPathTargetRef.current = menuTarget
+    if (editorDirty.current || editor?.detached || prompt || conflicts.length) {
+      lastPathTargetRef.current = menuTarget
+      previousTarget.current = menuTarget
+      notify(t('请先处理未保存的文件或当前文件操作，再重新定位'), 'error')
+      return
+    }
+    // Agent navigation supersedes the bookmark even on the very same host.
+    closeBookmarks()
     setSessionId(menuTarget.id)
-    setEditorPath(menuTarget.path)
+  }, [hidden, menuTarget, sshSessions, closeBookmarks, editor?.detached, prompt, conflicts, notify])
+
+  useEffect(() => {
+    if (hidden || !agentPathPending || !menuTarget?.path || menuTarget === lastPathTargetRef.current) return
+    lastPathTargetRef.current = menuTarget
+    if (sessionPendingOnly || !sshSessions.some((s) => s.id === sessionId)) return
+    pendingRemoteSelectionRef.current[sessionId] = null
+    if (followedCwd) lastFollowedCwdRef.current = `${sessionId}:${followedCwd}`
+    setEditor({ sessionId, path: menuTarget.path })
     const dir = menuTarget.path.includes('/')
       ? menuTarget.path.slice(0, menuTarget.path.lastIndexOf('/')) || '/'
       : '/'
-    void loadRemote(dir, menuTarget.id)
-  }, [menuTarget, sshSessions, loadRemote])
+    setRemoteNav((prev) => sftpNavigate(prev, normalizeRemotePath(dir)))
+    void loadRemote(dir, menuTarget.id, { allowConnect: true })
+  }, [hidden, agentPathPending, menuTarget, sessionId, sessionPendingOnly, sshSessions, followedCwd, loadRemote])
 
   // Follow the terminal's current directory reported through OSC 7.
-  const followedCwd = sessionId && remoteCwdBySession ? remoteCwdBySession[sessionId] : undefined
   useEffect(() => {
-    if (!followCwd || !followedCwd || !sessionId) return
+    if (!followedCwd || !sessionId || hidden || sessionPendingOnly || currentSessionState !== 'connected') return
+    if (invalidatedCwds.current.get(sessionId) === followedCwd) return
     const key = `${sessionId}:${followedCwd}`
+    if (bookmarkOpeningRef.current) {
+      // Remember OSC 7 notifications that arrive mid-jump so a failed jump
+      // does not replay the stale directory afterwards.
+      lastFollowedCwdRef.current = key
+      return
+    }
+    if (!followCwd || followPaused) return
     if (lastFollowedCwdRef.current === key) return
     lastFollowedCwdRef.current = key
+    cancelBookmarkJump()
+    setRemoteNav((prev) => sftpNavigate(prev, followedCwd))
     void loadRemote(followedCwd, sessionId)
-  }, [followCwd, followedCwd, sessionId, loadRemote])
+  }, [followCwd, followPaused, followedCwd, sessionId, sessionPendingOnly, currentSessionState, hidden, loadRemote, cancelBookmarkJump])
+
+  // A queued refresh belongs to the host visible when the transfer completed.
+  useLayoutEffect(() => {
+    setTransferRefreshPending(false)
+    if (transferRefreshTimer.current !== null) {
+      window.clearTimeout(transferRefreshTimer.current)
+      transferRefreshTimer.current = null
+    }
+  }, [hidden, sessionId])
+
+  // Pausing follow and any in-flight jump belong to one session only.
+  useLayoutEffect(() => {
+    setFollowPaused(false)
+    closeBookmarks()
+  }, [sessionId, closeBookmarks])
+
+  // A disconnect or new connection generation invalidates an in-flight jump
+  // and never inherits the paused follow state of the previous connection.
+  useLayoutEffect(() => {
+    if (currentSessionState === 'connected' && !sessionPendingOnly) return
+    cancelBookmarkJump()
+    setFollowPaused(false)
+    lastFollowedCwdRef.current = ''
+  }, [currentSessionState, sessionPendingOnly, sessionId, cancelBookmarkJump])
+
+  // Collapsing the file area cancels an uncommitted bookmark jump.
+  useLayoutEffect(() => {
+    if (!hidden) return
+    closeBookmarks()
+    remoteRequest.current += 1
+    setRemoteLoading(false)
+  }, [hidden, closeBookmarks])
+
+  function resumeFollow(): void {
+    cancelBookmarkJump()
+    setFollowPaused(false)
+    lastFollowedCwdRef.current = ''
+    if (!followCwd || !followedCwd || !sessionId) return
+    if (invalidatedCwds.current.get(sessionId) === followedCwd) return
+    // Only jump to the latest valid OSC 7 directory of the current connection.
+    lastFollowedCwdRef.current = `${sessionId}:${followedCwd}`
+    setRemoteNav((prev) => sftpNavigate(prev, followedCwd))
+    void loadRemote(followedCwd, sessionId)
+  }
+
+  async function openBookmark(
+    bookmark: SftpBookmark,
+    includeLocal: boolean
+  ): Promise<BookmarkOpenOutcome> {
+    const sid = pathsRef.current.sessionId
+    if (hiddenRef.current || bookmarkOpeningRef.current || conflicts.length || editor || prompt) {
+      return { ok: false, error: t('打开书签已取消') }
+    }
+    if (!sid || sid !== bookmark.sessionId) {
+      return { ok: false, error: t('书签不属于当前会话，请在对应的文件面板中打开') }
+    }
+    if (pendingOnlySetRef.current.has(sid)) {
+      return { ok: false, error: t('该窗格待连接，请先点击“连接此窗格”后再打开书签') }
+    }
+    if (stateRef.current[sid] !== 'connected') {
+      return { ok: false, error: t('连接已断开，未切换目录。重新连接后请再次打开书签') }
+    }
+    const seq = ++bookmarkSeqRef.current
+    bookmarkOpeningRef.current = true
+    setBookmarkOpening(true)
+    // Invalidate any automatic load started before this explicit jump.
+    remoteRequest.current += 1
+    if (includeLocal && bookmark.localPath) localRequest.current += 1
+    const res = await window.remoteApi.bookmarks.open({
+      id: bookmark.id,
+      version: bookmark.version,
+      includeLocal: Boolean(bookmark.localPath) && includeLocal
+    }).catch(() => ({ ok: false as const, error: t('打开书签失败') }))
+    if (!mountedRef.current) {
+      return { ok: false, error: t('打开书签已取消') }
+    }
+    const currentSeq = bookmarkJumpResultIsCurrent({
+      requestSeq: seq,
+      activeSeq: bookmarkSeqRef.current,
+      hidden: hiddenRef.current,
+      currentSessionId: pathsRef.current.sessionId,
+      requestSessionId: sid
+    })
+    if (currentSeq) {
+      bookmarkOpeningRef.current = false
+      setBookmarkOpening(false)
+    }
+    if (!currentSeq) return { ok: false, cancelled: true }
+    if (!res.ok) {
+      if (!stateRef.current[sid] || stateRef.current[sid] !== 'connected') {
+        return {
+          ok: false,
+          error: t('连接已断开，未切换目录。重新连接后请再次打开书签')
+        }
+      }
+      return { ok: false, error: res.error, localFailed: 'failedSide' in res && res.failedSide === 'local' }
+    }
+    const result = res.data
+    if (result.sessionId !== pathsRef.current.sessionId) {
+      return { ok: false, error: t('当前会话已变化，未切换目录') }
+    }
+    const previousRemotePath = remoteNavRef.current.path
+    const nextRemote = {
+      path: result.remote.path,
+      history:
+        previousRemotePath === result.remote.path
+          ? remoteNavRef.current.history
+          : [...remoteNavRef.current.history, previousRemotePath].slice(-50)
+    }
+    if (previousRemotePath === result.remote.path) {
+      const existing = result.remote.entries.map((entry) => entry.path)
+      setRemoteSelected((prev) => new Set(filterExistingSelection([...prev], existing)))
+    } else {
+      setRemoteSelected(new Set())
+    }
+    remoteAnchorRef.current = null
+    setRemoteNav(nextRemote)
+    remoteNavRef.current = nextRemote
+    setRemoteResult({ id: sid, listing: result.remote })
+    setRemoteError('')
+    setRemoteLoading(false)
+    pendingRemoteSelectionRef.current[sid] = null
+
+    if (result.local) {
+      const previousLocalPath = localNavRef.current.path
+      const nextLocal = {
+        path: result.local.path,
+        history:
+          previousLocalPath === result.local.path
+            ? localNavRef.current.history
+            : [...localNavRef.current.history, previousLocalPath].slice(-50)
+      }
+      if (previousLocalPath === result.local.path) {
+        const existing = result.local.entries.map((entry) => entry.path)
+        setLocalSelected((prev) => new Set(filterExistingSelection([...prev], existing)))
+      } else {
+        setLocalSelected(new Set())
+      }
+      localAnchorRef.current = null
+      setLocalNav(nextLocal)
+      localNavRef.current = nextLocal
+      setLocalListing(result.local)
+      setLocalError('')
+      setLocalLoading(false)
+    }
+
+    if (followCwdRef.current) {
+      setFollowPaused(true)
+      if (followedCwdRef.current) {
+        lastFollowedCwdRef.current = `${sid}:${followedCwdRef.current}`
+      }
+    }
+    return { ok: true }
+  }
+
+  // Reveal the transfer queue when the bottom tool entry asks for it.
+  useEffect(() => {
+    if (queueOpenRequest > 0) setQueueOpen(true)
+  }, [queueOpenRequest])
+
+  // Report active/failed transfer counts for the always-visible tool entry.
+  useEffect(() => {
+    onTransferSummary?.(summarizeTransfers(transfers))
+  }, [transfers, onTransferSummary])
 
   // Dismiss context menus on outside click / Escape.
   useEffect(() => {
@@ -989,7 +1638,7 @@ export function SftpPanel({
         ? t('已新建目录：{name}', { name: value })
         : t('已重命名为：{name}', { name: value })
     )
-    await loadRemote(remoteListing?.path, sessionId)
+    await loadRemote(remoteListing?.path, sessionId, { allowConnect: true })
   }
 
   async function handleDeleteEntries(entries: SftpEntry[]): Promise<void> {
@@ -1014,7 +1663,7 @@ export function SftpPanel({
     }
     notify(t('已删除 {count} 项', { count: res.data }))
     setRemoteSelected(new Set())
-    await loadRemote(remoteListing?.path, sessionId)
+    await loadRemote(remoteListing?.path, sessionId, { allowConnect: true })
   }
 
   function handleRemoteContextMenu(e: React.MouseEvent, entry: SftpEntry | null): void {
@@ -1039,24 +1688,77 @@ export function SftpPanel({
   }
 
   const selectedSession = sshSessions.find((s) => s.id === sessionId)
-  const sessionState = sessionId ? states[sessionId] ?? 'disconnected' : 'disconnected'
+  const sessionState = currentSessionState
+  // A one-shot SSH connection can close before React commits its listing.
+  // Derive the empty-state prompt from this render so it cannot hide a successful read.
+  const remoteHint = !sessionId
+    ? t('请先选择一个 SSH 会话')
+    : sessionPendingOnly
+      ? t('该窗格待连接，请先点击“连接此窗格”后再浏览远程文件')
+      : remoteError || (!remoteListing && sessionState === 'disconnected'
+          ? t('会话未连接。点击刷新可临时连接并浏览目录。')
+          : '')
   const activeTransfers = transfers.filter((t) => t.state === 'running' || t.state === 'queued').length
   const currentConflict = conflicts[0] ?? null
+  const bookmarkSession = selectedSession
+  const bookmarkCanOpen = Boolean(
+    bookmarkSession &&
+      bookmarkSession.id === sessionId &&
+      !pendingOnlySelected &&
+      !remoteLoading && !localLoading &&
+      sessionState === 'connected' &&
+      remoteListing
+  )
+  const bookmarkUnavailableReason = pendingOnlySelected
+    ? t('该窗格待连接，请先点击“连接此窗格”后再打开书签')
+    : sessionState !== 'connected'
+      ? t('连接已断开，未切换目录。重新连接后请再次打开书签')
+      : !remoteListing
+        ? t('请先成功读取当前目录后再打开书签')
+        : undefined
 
   const localDropPaths = (paths: string[], targetDir: string, draggedSide: 'local' | 'remote'): void => {
+    if (bookmarkOpening) return
     if (draggedSide === 'remote') void download(paths, targetDir)
     else void upload(paths, targetDir)
   }
   const remoteDropPaths = (paths: string[], targetDir: string, draggedSide: 'local' | 'remote'): void => {
+    if (bookmarkOpening) return
     if (draggedSide === 'local') void upload(paths, targetDir)
     else void download(paths, targetDir)
   }
 
   return (
     <section
-      className="sftp-drawer"
+      className={`sftp-drawer${hidden ? ' is-dock-hidden' : ''}`}
       style={height === undefined ? undefined : { height: `${height}px` }}
     >
+      {bookmarkSession && bookmarksOpen && !hidden && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(event) => {
+            event.preventDefault()
+            dismissBookmarks()
+          }}
+        >
+          <SftpBookmarksPanel
+            session={bookmarkSession}
+            mode="panel"
+            canOpen={bookmarkCanOpen && !bookmarkOpening}
+            unavailableReason={bookmarkUnavailableReason}
+            currentRemotePath={bookmarkCanOpen ? remoteListing?.path : null}
+            currentLocalPath={localListing?.path ?? null}
+            onOpen={openBookmark}
+            onCancelOpen={cancelBookmarkJump}
+            onOpenSuccess={() => {
+              setBookmarksOpen(false)
+              remoteListRef.current?.focus()
+            }}
+            onClose={dismissBookmarks}
+            onNotice={notify}
+          />
+        </div>
+      )}
       <div className="drawer-header">
         <div className="drawer-title">
           <strong>{t('文件传输 · SFTP')}</strong>
@@ -1073,11 +1775,26 @@ export function SftpPanel({
             />
             {t('显示隐藏文件')}
           </label>
+          {followPaused && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              data-testid="sftp-follow-paused"
+              title={t('终端目录跟随已暂停，点击恢复并转到最新目录')}
+              onClick={resumeFollow}
+            >
+              {t('已暂停跟随 · 恢复')}
+            </button>
+          )}
           <label className="sftp-check" title={t('根据终端 OSC 7 序列自动切换到终端当前目录')}>
             <input
               type="checkbox"
               checked={followCwd}
-              onChange={(e) => setFollowCwd(e.target.checked)}
+              onChange={(e) => {
+                setFollowPaused(false)
+                lastFollowedCwdRef.current = ''
+                setFollowCwd(e.target.checked)
+              }}
             />
             {t('跟随终端目录')}
           </label>
@@ -1102,7 +1819,11 @@ export function SftpPanel({
         <select
           className="sftp-session-select"
           value={sessionId}
-          onChange={(e) => setSessionId(e.target.value)}
+          onChange={(e) => {
+            cancelBookmarkJump()
+            explicitConnectRef.current = e.target.value
+            setSessionId(e.target.value)
+          }}
           disabled={sshSessions.length === 0}
         >
           {sshSessions.length === 0 ? (
@@ -1126,6 +1847,25 @@ export function SftpPanel({
               : t(connectionText[sessionState])
             : t('未选择会话')}
         </span>
+        <button
+          type="button"
+          ref={bookmarkButtonRef}
+          className={`btn-ghost btn-xs bookmark-btn${bookmarksOpen ? ' is-active' : ''}`}
+          disabled={!selectedSession || Boolean(editor || prompt || currentConflict)}
+          aria-expanded={bookmarksOpen}
+          title={
+            selectedSession
+              ? t('按会话保存和打开常用远端目录')
+              : t('请先选择一个 SSH 会话')
+          }
+          data-testid="sftp-bookmarks"
+          onClick={() => {
+            if (bookmarksOpen) closeBookmarks()
+            else setBookmarksOpen(true)
+          }}
+        >
+          {t('书签')}
+        </button>
         <div className="sftp-actions">
           <button
             type="button"
@@ -1196,9 +1936,17 @@ export function SftpPanel({
           selected={localSelected}
           showHidden={showHidden}
           disabled={false}
-          onPathSubmit={(p) => void loadLocal(p)}
-          onNavigate={(p) => void loadLocal(p)}
-          onRefresh={() => void loadLocal(localListing?.path)}
+          canBack={localNav.history.length > 0}
+          scrollScope="local"
+          scrollMemory={scrollMemoryRef.current}
+          onRememberScroll={rememberScrollFor}
+          onPathSubmit={(p) => navigateLocal(p)}
+          onNavigate={(p) => navigateLocal(p)}
+          onBack={backLocal}
+          onRefresh={() => {
+            cancelBookmarkJump()
+            void loadLocal(localListing?.path)
+          }}
           onToggleSelect={handleLocalToggle}
           onDropPaths={localDropPaths}
           onDropFiles={(files) => {
@@ -1222,19 +1970,28 @@ export function SftpPanel({
         />
         <FileBrowser
           side="remote"
+          listFocusRef={remoteListRef}
           listing={remoteListing}
           loading={remoteLoading}
-          error={sessionId ? remoteError : t('请先选择一个 SSH 会话')}
+          error={remoteHint}
           selected={remoteSelected}
           showHidden={showHidden}
           disabled={!sessionId}
-          onPathSubmit={(p) => void loadRemote(p, sessionId)}
-          onNavigate={(p) => void loadRemote(p, sessionId)}
-          onRefresh={() => void loadRemote(remoteListing?.path, sessionId)}
+          canBack={remoteNav.history.length > 0}
+          scrollScope={`remote:${sessionId}`}
+          scrollMemory={scrollMemoryRef.current}
+          onRememberScroll={rememberScrollFor}
+          onPathSubmit={(p) => navigateRemote(normalizeRemotePath(p))}
+          onNavigate={(p) => navigateRemote(p)}
+          onBack={backRemote}
+          onRefresh={() => {
+            cancelBookmarkJump()
+            void loadRemote(remoteListing?.path, sessionId, { allowConnect: true })
+          }}
           onToggleSelect={handleRemoteToggle}
           onDropPaths={remoteDropPaths}
           onOpenEntry={(entry) => {
-            if (!entry.isDirectory) setEditorPath(entry.path)
+            if (!entry.isDirectory) setEditor({ sessionId, path: entry.path })
           }}
           onEntryContextMenu={handleRemoteContextMenu}
           onDropFiles={(files, targetDir) => {
@@ -1345,7 +2102,7 @@ export function SftpPanel({
               onClick={() => {
                 const entry = contextMenu.entry
                 setContextMenu(null)
-                if (entry) void loadRemote(entry.path, sessionId)
+                if (entry) navigateRemote(entry.path)
               }}
             >
               {t('打开目录')}
@@ -1358,7 +2115,7 @@ export function SftpPanel({
               onClick={() => {
                 const entry = contextMenu.entry
                 setContextMenu(null)
-                if (entry) setEditorPath(entry.path)
+                if (entry) setEditor({ sessionId, path: entry.path })
               }}
             >
               {t('编辑')}
@@ -1408,7 +2165,7 @@ export function SftpPanel({
             className="context-menu-item"
             onClick={() => {
               setContextMenu(null)
-              void loadRemote(remoteListing?.path, sessionId)
+              void loadRemote(remoteListing?.path, sessionId, { allowConnect: true })
             }}
           >
             {t('刷新')}
@@ -1462,14 +2219,17 @@ export function SftpPanel({
         </div>
       )}
 
-      {editorPath && sessionId && (
+      {editor && (
         <SftpFileEditor
-          sessionId={sessionId}
-          path={editorPath}
-          onClose={() => setEditorPath(null)}
-          onSaved={() => void loadRemote(remoteListing?.path, sessionId)}
+          key={JSON.stringify([editor.sessionId, editor.path])}
+          sessionId={editor.sessionId}
+          path={editor.path}
+          detached={editor.detached}
+          onClose={() => setEditor(null)}
+          onSaved={() => void loadRemote(pathsRef.current.remote, editor.sessionId)}
           onNotice={notify}
-          onDirtyChange={onEditorDirtyChange}
+          onDirtyChange={handleEditorDirty}
+          onAttachSnippet={editor.detached ? undefined : onAttachFileSnippet}
         />
       )}
 

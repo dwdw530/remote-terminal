@@ -258,6 +258,8 @@ export interface SftpPickPathsInput {
 export interface SftpListRemoteInput {
   sessionId: string
   path?: string
+  /** Only an explicit browse action may start an SSH connection. */
+  allowConnect?: boolean
 }
 
 export interface SftpUploadInput {
@@ -316,6 +318,45 @@ export interface SftpConflictEvent {
   kind: 'open' | 'closed'
   request?: ConflictRequest
   requestId?: string
+}
+
+export interface SftpBookmark {
+  id: string
+  sessionId: string
+  name: string
+  remotePath: string
+  localPath: string | null
+  targetFingerprint: string
+  version: number
+  createdAt: string
+  updatedAt: string
+  /** True when the session target/type no longer matches the saved binding. */
+  stale: boolean
+}
+
+export interface SftpBookmarkInput {
+  /** Present when updating an existing bookmark. */
+  id?: string
+  sessionId: string
+  name: string
+  remotePath: string
+  localPath?: string | null
+  /** Explicitly bind a changed target/path to the current session target. */
+  rebind?: boolean
+}
+
+export interface SftpBookmarkOpenInput {
+  id: string
+  version: number
+  /** When false only the remote half is read (used by "仅打开远端" and remote-only bookmarks). */
+  includeLocal: boolean
+}
+
+export interface SftpBookmarkOpenResult {
+  bookmark: SftpBookmark
+  sessionId: string
+  remote: SftpListing
+  local: SftpListing | null
 }
 
 export interface SftpStateSnapshot {
@@ -392,6 +433,7 @@ export type TerminalFontFamily =
 export type ThemeMode = 'dark' | 'light' | 'system'
 export type UiDensity = 'compact' | 'standard' | 'comfortable'
 export type ResolvedTheme = 'dark' | 'light'
+export type TerminalCursorStyle = 'bar' | 'block' | 'underline'
 
 export interface AppearanceSettings {
   themeMode: ThemeMode
@@ -400,6 +442,9 @@ export interface AppearanceSettings {
   terminalFontFamily: TerminalFontFamily
   terminalFontSize: number
   terminalLineHeight: number
+  terminalCursorStyle: TerminalCursorStyle
+  terminalCursorBlink: boolean
+  terminalScrollbackLines: number
 }
 
 /** Read-only appearance snapshot pushed by the main process (the single theme source). */
@@ -487,6 +532,33 @@ export interface CloseImpactInput {
 
 export interface UiStateInput {
   dirtyRemoteEditor: boolean
+}
+
+/** In-app exit / close-window prompt exchanged between main and renderer. */
+export type ExitDialogRiskKey =
+  | 'ssh'
+  | 'sftp'
+  | 'exec'
+  | 'portForward'
+  | 'ai'
+  | 'pendingApproval'
+  | 'dirtyEditor'
+
+export interface ExitDialogRiskItem {
+  key: ExitDialogRiskKey
+  count?: number
+}
+
+export type ExitDialogRequest =
+  | { requestId: string; kind: 'exit-risk'; risks: ExitDialogRiskItem[] }
+  | { requestId: string; kind: 'close-action' }
+
+export type ExitDialogAction = 'cancel' | 'handle' | 'quit' | 'tray' | 'exit'
+
+export interface ExitDialogResponse {
+  requestId: string
+  action: ExitDialogAction
+  remember?: boolean
 }
 
 /* ---------- Server monitoring (M3) ---------- */
@@ -679,13 +751,24 @@ export interface AiMessagePage {
 
 export type AiRiskLevel = 'low' | 'medium' | 'high'
 
-export type AiApprovalDecision = 'approved' | 'rejected' | 'auto' | 'policy'
+export type AiApprovalDecision = 'approved' | 'rejected' | 'auto' | 'policy' | 'cancelled'
 
 export interface AiPlanStep {
   id: string
   title: string
   status: 'pending' | 'in_progress' | 'done' | 'blocked'
 }
+
+/** Structured, authoritative tool execution outcome (never derived from formatted output text). */
+export type AiToolOutcomeKind =
+  | 'success'
+  | 'non_zero_exit'
+  | 'timeout'
+  | 'cancelled'
+  | 'connection_lost'
+  | 'unknown'
+  | 'error'
+  | 'written'
 
 export interface AiToolCallInfo {
   toolCallId: string
@@ -699,8 +782,151 @@ export interface AiToolCallInfo {
   error?: string
   /** Actionable hint appended when the tool call fails. */
   suggestion?: string
+  /** Structured outcome; authoritative over the formatted output text. */
+  outcome?: AiToolOutcomeKind
+  exitCode?: number | null
+  timedOut?: boolean
+  cancelled?: boolean
+  truncated?: boolean
+  /** True when the result could not be confirmed (for example the connection dropped mid-call). */
+  resultUnknown?: boolean
+  /** File writes: true once the write was confirmed at the SFTP layer. */
+  wrote?: boolean
+  /** Bounded, redacted structured stdout/stderr from the SSH executor (never raw). */
+  stdout?: string
+  stderr?: string
+  /** Structured pagination info when the output was paged. */
+  pagination?: { page: number; totalPages: number }
   startedAt?: number
   endedAt?: number
+}
+
+export type AiVerificationStatus = 'unverified' | 'passed' | 'failed'
+
+export interface AiVerificationCheckInput {
+  id?: string
+  command: string
+  cwd?: string
+  /** Default 0. */
+  expectedExitCode?: number
+  /** Optional literal output condition (searched in structured stdout+stderr). */
+  expectedOutputContains?: string
+}
+
+export interface AiVerificationCheckDefinition {
+  id: string
+  command: string
+  cwd: string
+  expectedExitCode: number
+  expectedOutputContains?: string
+}
+
+export interface AiVerificationCheckResult {
+  checkId: string
+  command: string
+  cwd: string
+  expectedExitCode: number
+  expectedOutputContains?: string
+  /** passed = contract matched; failed = contract mismatch; unverified = could not judge. */
+  status: 'passed' | 'failed' | 'unverified'
+  exitCode: number | null
+  timedOut: boolean
+  cancelled: boolean
+  truncated: boolean
+  /** Connection generation at execution time. */
+  connectionId: number | null
+  /** Host bound at execution time (when available). */
+  host?: string | null
+  /** Change generation at execution time; stale results are not counted as passed. */
+  changeGeneration: number
+  executedAt: number
+  reason?: string
+  /** True when a later change or reconnection invalidated this result. */
+  stale?: boolean
+  /** True when only the exit code condition was checked. */
+  exitCodeOnly: boolean
+}
+
+export interface AiTaskVerification {
+  /** Whether the user confirmed explicit checks before sending. */
+  configured: boolean
+  status: AiVerificationStatus
+  /** Confirmed check definitions (immutable for the run). */
+  definitions: AiVerificationCheckDefinition[]
+  checks: AiVerificationCheckResult[]
+  /** Number of completed changes during the run; stale results are invalidated on change. */
+  changeGeneration: number
+  /** True when all current check results are fresh for the latest change and connection. */
+  stale: boolean
+}
+
+export type AiAttachmentKind =
+  | 'terminal_selection'
+  | 'terminal_recent'
+  | 'file_snippet'
+  | 'monitor_snapshot'
+  | 'tool_result'
+
+export interface AiAttachmentSource {
+  kind: AiAttachmentKind
+  sessionId: string
+  /** Host display name at capture time. */
+  hostName: string
+  /** Human-readable origin (terminal id, absolute file path + line range, monitor, tool call). */
+  sourceLabel: string
+  capturedAt: number
+  /** Character count of the captured (redacted) text. */
+  charCount: number
+  truncated: boolean
+  /** True when heuristic redaction changed the captured text. */
+  redacted: boolean
+  monitorStatus?: string
+  page?: number
+  totalPages?: number
+}
+
+/** Memory-only captured context attachment. Content stays in main memory until sent. */
+export interface AiContextAttachment {
+  id: string
+  source: AiAttachmentSource
+  /** Display preview text (bounded, redacted). Never persisted. */
+  preview: string
+}
+
+export interface AiContextCaptureInput {
+  /** Target session; injected by the renderer capture helper and validated in main. */
+  sessionId?: string
+  kind: AiAttachmentKind
+  terminalId?: string
+  /** Renderer selection text for terminal_selection. */
+  text?: string
+  /** File snippet source. */
+  path?: string
+  startLine?: number
+  endLine?: number
+  /** Monitor snapshot: force a fresh sample instead of cached data. */
+  refresh?: boolean
+  /** Tool result source. */
+  runId?: string
+  toolCallId?: string
+  /** Explicit user confirmation for sensitive read paths. */
+  sensitiveConfirmed?: boolean
+}
+
+/** Main-process resolved attachment payload passed to the runner (never from renderer directly). */
+export interface AiResolvedAttachment {
+  id: string
+  kind: AiAttachmentKind
+  hostName: string
+  sessionId: string
+  sourceLabel: string
+  capturedAt: number
+  truncated: boolean
+  redacted: boolean
+  monitorStatus?: string
+  page?: number
+  totalPages?: number
+  text: string
 }
 
 export interface AiWritePreviewLine {
@@ -787,6 +1013,7 @@ export type AiRunEvent =
       conversationId?: string
       userMessageId?: number | null
     }
+  | { type: 'run_progress'; runId: string; progress: AiRunProgress }
   | { type: 'assistant_delta'; runId: string; text: string }
   | { type: 'assistant_reasoning_delta'; runId: string; text: string }
   | {
@@ -800,15 +1027,26 @@ export type AiRunEvent =
   | { type: 'tool_update'; runId: string; call: AiToolCallInfo }
   | { type: 'approval_request'; runId: string; request: AiApprovalRequest }
   | { type: 'question_request'; runId: string; request: AiQuestionRequest }
-  | { type: 'question_resolved'; runId: string; requestId: string }
-  | { type: 'approval_resolved'; runId: string; requestId: string; decision: 'approved' | 'rejected' }
+  | { type: 'question_resolved'; runId: string; requestId: string; cancelled?: boolean }
+  | {
+      type: 'approval_resolved'
+      runId: string
+      requestId: string
+      decision: 'approved' | 'rejected'
+      cancelled?: boolean
+    }
   | { type: 'plan'; runId: string; steps: AiPlanStep[] }
+  | { type: 'verification_update'; runId: string; verification: AiTaskVerification }
   | {
       type: 'run_finished'
       runId: string
       status: AiRunStatus
       error?: string
       conversationId?: string
+      verification?: AiTaskVerification
+      stopReason?: AiStopReason
+      progress?: AiRunProgress
+      recordState?: AiTaskRecordSaveState
     }
   | { type: 'run_error'; runId: string; message: string }
 
@@ -819,6 +1057,54 @@ export type AiRunStatus =
   | 'cancelled'
   | 'interrupted'
   | 'max_steps'
+
+export type AiRunPhase =
+  | 'preparing'
+  | 'waiting_model'
+  | 'receiving'
+  | 'tool'
+  | 'awaiting_approval'
+  | 'awaiting_question'
+  | 'verifying'
+  | 'stopping'
+  | 'finished'
+
+export type AiStopReason =
+  | 'user_stop'
+  | 'disconnected'
+  | 'session_deleted'
+  | 'time_limit'
+  | 'round_limit'
+  | 'app_restart'
+
+export type AiTaskRecordSaveState = 'saved' | 'history_off' | 'not_saved' | 'incomplete'
+
+/**
+ * Progress snapshot for one run. `revision` increases monotonically and the
+ * renderer ignores stale progress/terminal updates for the same run.
+ */
+export interface AiRunProgress {
+  runId: string
+  revision: number
+  phase: AiRunPhase
+  phaseStartedAt: number
+  /** Model requests actually started (1-based) and the fixed per-run limit. */
+  round: number
+  roundLimit: number
+  /** Remaining time budget at the time this snapshot was produced. */
+  remainingMs: number
+  timeLimitMs: number
+  toolCount: number
+  /** Older messages omitted by context compression in the current round. */
+  omittedMessages: number
+  checkIndex?: number
+  checkCount?: number
+  stopReason?: AiStopReason
+  /** Timestamp of the latest phase/key-number change (expanded row). */
+  lastActivityAt: number
+  /** Whether the task record for this run was saved, skipped or failed. */
+  recordState?: AiTaskRecordSaveState
+}
 
 export interface AiSendInput {
   providerId: string
@@ -831,6 +1117,12 @@ export interface AiSendInput {
   terminalId?: string
   /** Explicit history continuation: fail instead of falling back when the conversation is gone. */
   requireConversation?: boolean
+  /** Main-issued context attachment ids; resolved and re-validated in the main process. */
+  attachmentIds?: string[]
+  /** User-confirmed read-only verification checks for this run. */
+  verificationChecks?: AiVerificationCheckInput[]
+  /** Resolved attachments (main-process only; never accepted from IPC payloads). */
+  resolvedAttachments?: AiResolvedAttachment[]
 }
 
 export interface AiTestProviderInput {
@@ -883,6 +1175,23 @@ export interface AiRunSnapshot {
   endedAt?: number
   /** Persisted user message ID for this run when history saving succeeded. */
   userMessageId?: number | null
+  /** Task acceptance state, separate from protocol run status. */
+  verification: AiTaskVerification
+  /** Incremental run progress (phase, round, remaining budget). */
+  progress?: AiRunProgress
+  stopReason?: AiStopReason
+  recordState?: AiTaskRecordSaveState
+  /** Attachment source summaries for the current run (no attachment bodies). */
+  attachments?: Array<{
+    id: string
+    kind: AiAttachmentKind
+    hostName: string
+    sourceLabel: string
+    capturedAt: number
+    charCount: number
+    truncated: boolean
+    redacted: boolean
+  }>
 }
 
 export interface AiAuditEntry {
@@ -895,6 +1204,154 @@ export interface AiAuditEntry {
   approval: string
   resultSummary: string
   createdAt: string
+}
+
+export type AiTaskVerificationFilter =
+  | 'all'
+  | 'passed'
+  | 'failed'
+  | 'unverified'
+  | 'not_configured'
+
+export type AiTaskRunStatusFilter = 'all' | AiRunStatus
+
+/** Stored verification status column value for a task record. */
+export type AiTaskRecordVerificationStatus =
+  | 'passed'
+  | 'failed'
+  | 'unverified'
+  | 'not_configured'
+
+export interface AiTaskRecordSummary {
+  runId: string
+  sessionId: string
+  conversationId: string
+  userMessageId: number
+  questionSnippet: string
+  startedAt: string
+  endedAt: string | null
+  status: AiRunStatus
+  stopReason?: AiStopReason
+  verificationStatus?: AiTaskRecordVerificationStatus
+  verificationPassed?: number
+  verificationTotal?: number
+  recordIncomplete?: boolean
+}
+
+export interface AiTaskPageInput {
+  sessionId: string
+  query?: string
+  runStatus?: AiTaskRunStatusFilter
+  verificationFilter?: AiTaskVerificationFilter
+  cursor?: string | null
+  limit?: number
+}
+
+export interface AiTaskPage {
+  tasks: AiTaskRecordSummary[]
+  nextCursor: string | null
+  total: number
+}
+
+/** Frozen per-check result saved with a finished task record. */
+export interface AiTaskCheckSummary {
+  /** 1-based position in the user's confirmation order. */
+  index: number
+  checkId: string
+  status: 'passed' | 'failed' | 'unverified'
+  expectedExitCode: number
+  exitCode: number | null
+  /** True when only the exit code condition could be checked. */
+  exitCodeOnly: boolean
+  expectedOutputContains?: string
+  outputMatched?: boolean
+  truncated: boolean
+  timedOut: boolean
+  cancelled: boolean
+  /** True when a later change or reconnection invalidated this result. */
+  stale: boolean
+  reason?: string
+}
+
+export interface AiTaskVerificationSummary {
+  configured: boolean
+  status: 'passed' | 'failed' | 'unverified'
+  passed: number
+  total: number
+  evaluatedAt: number
+  checks: AiTaskCheckSummary[]
+}
+
+export interface AiTaskEvent {
+  seq: number
+  /** Offset from run start in milliseconds (bounded). */
+  offsetMs: number
+  kind: 'tool' | 'approval' | 'check' | 'change'
+  toolName?: string
+  risk?: AiRiskLevel
+  /** Approval method recorded for the tool call (auto/approved/rejected/cancelled/policy). */
+  approval?: string
+  outcome?: AiToolOutcomeKind
+  wrote?: boolean
+  exitCode?: number | null
+  truncated?: boolean
+  resultUnknown?: boolean
+  rejected?: boolean
+  /** Approval decision event. */
+  decision?: 'approved' | 'rejected' | 'cancelled'
+  /** Check event fields. */
+  checkIndex?: number
+  checkId?: string
+  checkStatus?: 'passed' | 'failed' | 'unverified'
+  expectedExitCode?: number
+  exitCodeOnly?: boolean
+  outputExpected?: string
+  outputMatched?: boolean
+  stale?: boolean
+  reason?: string
+}
+
+/** Bounded summary persisted in ai_runs.task_summary_json (max 64 KiB). */
+export interface AiTaskSummaryV1 {
+  version: 1
+  stopReason?: AiStopReason
+  rounds: number
+  roundLimit: number
+  durationMs?: number
+  toolCount: number
+  changeCount: number
+  omittedMessages: number
+  /** True when some persisted fields/events could not be saved completely. */
+  incomplete?: boolean
+  verification?: AiTaskVerificationSummary
+  events: AiTaskEvent[]
+  omittedEvents?: number
+  /** Source attachment categories and counts only (no labels or paths). */
+  sourceCounts?: Array<{ kind: AiAttachmentKind; count: number }>
+}
+
+export interface AiTaskDetailInput {
+  sessionId: string
+  runId: string
+}
+
+export interface AiTaskRecordDetail {
+  runId: string
+  sessionId: string
+  conversationId: string
+  userMessageId: number
+  question: string
+  /** False when the original user message is gone or no longer belongs to the conversation. */
+  questionAvailable: boolean
+  startedAt: string
+  endedAt: string | null
+  status: AiRunStatus
+  stopReason?: AiStopReason
+  verificationStatus?: AiTaskRecordVerificationStatus
+  summary: AiTaskSummaryV1 | null
+  /** True when the stored summary JSON could not be parsed. */
+  summaryCorrupt?: boolean
+  recordIncomplete?: boolean
 }
 
 /* ---------- Efficiency (M4-A) ---------- */

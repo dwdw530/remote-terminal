@@ -64,6 +64,47 @@ function resolveCrypto(): SessionSecretCrypto {
   if (!cryptoProvider) throw new Error('系统加密不可用，无法保存密码')
   return cryptoProvider
 }
+const INVALIDATED_BOOKMARK_BINDING = '!!stale-binding!!'
+
+function bookmarkTableAvailable(conn: SessionDb): boolean {
+  try {
+    return Boolean(
+      conn
+        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'sftp_bookmarks'")
+        .get()
+    )
+  } catch {
+    return false
+  }
+}
+
+function collectJumpDependents(conn: SessionDb, rootId: string): string[] {
+  const seen = new Set<string>()
+  const queue = [rootId]
+  while (queue.length > 0) {
+    const current = queue.shift() as string
+    const rows = conn
+      .prepare('SELECT id FROM sessions WHERE jump_session_id = ?')
+      .all(current) as Array<{ id: string }>
+    for (const row of rows) {
+      if (row.id === rootId || seen.has(row.id)) continue
+      seen.add(row.id)
+      queue.push(row.id)
+    }
+  }
+  return [...seen]
+}
+
+/**
+ * Permanently invalidates bookmarks bound to a changed session identity and to
+ * every session whose jump chain uses it, even if the old values are restored.
+ */
+function invalidateBookmarksForSessionChange(conn: SessionDb, sessionId: string): void {
+  if (!bookmarkTableAvailable(conn)) return
+  const affected = [sessionId, ...collectJumpDependents(conn, sessionId)]
+  const update = conn.prepare('UPDATE sftp_bookmarks SET target_fingerprint = ? WHERE session_id = ?')
+  for (const id of affected) update.run(INVALIDATED_BOOKMARK_BINDING, id)
+}
 
 interface SessionRow {
   id: string
@@ -390,6 +431,15 @@ export async function saveSession(input: SessionInput, db?: SessionDb): Promise<
   const now = new Date().toISOString()
   const id = existing ? existing.id : randomUUID()
   const targetChanged = existing && (existing.host !== input.host || existing.port !== input.port)
+  const bookmarkIdentityChanged = Boolean(
+    existing &&
+      (existing.type !== input.type ||
+        existing.host !== input.host ||
+        existing.port !== input.port ||
+        existing.username !== input.username ||
+        (existing.jump_session_id ?? null) !== jumpSessionId)
+  )
+
   if (existing?.type === 'ssh' && input.type === 'rdp') {
     if (activityProvider?.(id) || sessionHasMcpGrant(id, conn) ||
         conn.prepare('SELECT 1 FROM sessions WHERE jump_session_id = ? LIMIT 1').get(id) ||
@@ -529,6 +579,9 @@ export async function saveSession(input: SessionInput, db?: SessionDb): Promise<
     } else if (dropSecret) {
       conn.prepare('DELETE FROM secrets WHERE session_id = ?').run(id)
     }
+    if (existing && bookmarkIdentityChanged) {
+      invalidateBookmarksForSessionChange(conn, id)
+    }
     conn.exec?.('COMMIT')
   } catch (err) {
     conn.exec?.('ROLLBACK')
@@ -542,7 +595,19 @@ export async function saveSession(input: SessionInput, db?: SessionDb): Promise<
 
 export function deleteSession(id: unknown, db?: SessionDb): void {
   if (typeof id !== 'string' || !id) throw new Error('无效的会话 ID')
-  resolveSessionDb(db).prepare('DELETE FROM sessions WHERE id = ?').run(id)
+  const conn = resolveSessionDb(db)
+  // Deleting a jump host leaves downstream rows alive with jump_session_id
+  // set to NULL. Invalidate every dependent bookmark first so the old jump
+  // chain's paths stay rejected, and delete as one transaction.
+  conn.exec?.('BEGIN')
+  try {
+    invalidateBookmarksForSessionChange(conn, id)
+    conn.prepare('DELETE FROM sessions WHERE id = ?').run(id)
+    conn.exec?.('COMMIT')
+  } catch (err) {
+    conn.exec?.('ROLLBACK')
+    throw err
+  }
 }
 
 export interface SessionWithSecret {

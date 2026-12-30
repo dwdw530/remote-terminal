@@ -87,7 +87,10 @@ export function getSettings(): AppSettings {
       uiFontSize: readSetting('uiFontSize'),
       terminalFontFamily: readSetting('terminalFontFamily'),
       terminalFontSize: readSetting('terminalFontSize'),
-      terminalLineHeight: readSetting('terminalLineHeight')
+      terminalLineHeight: readSetting('terminalLineHeight'),
+      terminalCursorStyle: readSetting('terminalCursorStyle'),
+      terminalCursorBlink: readSetting('terminalCursorBlink'),
+      terminalScrollbackLines: readSetting('terminalScrollbackLines')
     }),
     language: language === 'en' ? 'en' : 'zh',
     closeAction:
@@ -114,6 +117,9 @@ const SETTINGS_KEYS: readonly (keyof AppSettingsPatch)[] = [
   'terminalFontFamily',
   'terminalFontSize',
   'terminalLineHeight',
+  'terminalCursorStyle',
+  'terminalCursorBlink',
+  'terminalScrollbackLines',
   'language',
   'closeAction',
   'autoCheckUpdates',

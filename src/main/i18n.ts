@@ -27,6 +27,37 @@ const EN: Record<string, string> = {
   '无效的 MCP 配置参数': 'Invalid MCP configuration parameters',
   '无效的 MCP 授权参数': 'Invalid MCP grant parameters',
   '缺少会话 ID': 'Missing session ID',
+  '无效的书签参数': 'Invalid bookmark settings',
+  '无效的书签打开参数': 'Invalid bookmark request',
+  '无效的书签 ID': 'Invalid bookmark ID',
+  '书签名称不能为空': 'Enter a bookmark name.',
+  '书签名称不能包含控制字符': 'Bookmark names cannot contain control characters.',
+  '只有 SSH 会话可以保存目录书签': 'Only SSH sessions support directory bookmarks.',
+  '书签不存在或不属于该会话': 'This bookmark is missing or belongs to a different session.',
+  '书签不存在或已移除': 'This bookmark no longer exists.',
+  '书签版本无效，请刷新列表后重试': 'Invalid bookmark version. Refresh the list and try again.',
+  '书签已更新，请刷新列表后重试': 'This bookmark changed. Refresh the list and try again.',
+  '会话不存在或已删除': 'This session no longer exists.',
+  '该会话已不是 SSH 会话，无法打开书签': 'This session no longer supports SSH bookmarks.',
+  '会话正在连接，请稍后再打开书签': 'Wait for the SSH connection before opening this bookmark.',
+  '目标已变更，请重新选择目录并重新绑定': 'The target changed. Browse the new folder and rebind this bookmark.',
+  '目标已变更，请重新选择目录': 'The target changed. Select the folder again.',
+  '请先在当前连接中成功浏览该远端目录，再重新绑定书签': 'Browse this remote folder on the current connection before rebinding the bookmark.',
+  '会话目标已变化，未切换目录': 'The session target changed. Folders unchanged.',
+  '连接已断开，未切换目录。重新连接后请再次打开书签': 'Connection lost. Folders unchanged. Reconnect and open the bookmark again.',
+  '会话尚未连接，无法读取目录': 'Connect the session to read folders.',
+  '读取目录超时': 'The folder took too long to load',
+  '本地无法打开 {path}：{reason}。两个文件栏均保留在原位置。': 'Could not open local folder {path} ({reason}). Both folders are unchanged.',
+  '远端无法打开 {path}：{reason}。两个文件栏均保留在原位置。': 'Could not open remote folder {path} ({reason}). Both folders are unchanged.',
+  '远端路径不能包含控制字符': 'Remote paths cannot contain control characters.',
+  '远端路径不能为空': 'Enter a remote path.',
+  '远端路径过长': 'Remote path too long',
+  '远端路径必须是绝对路径': 'Use an absolute remote path.',
+  '无效的本地路径': 'Invalid local path',
+  '本地路径不能包含控制字符': 'Local paths cannot contain control characters.',
+  '本地路径过长': 'Local path too long',
+  '本地配对暂只支持盘符绝对路径，不支持网络共享或设备路径': 'Pairing requires an absolute drive path. Network shares and device paths are unsupported.',
+  '本地路径必须是带盘符的绝对路径，例如 D:\\work\\site': 'Use an absolute drive path such as D:\\work\\site.',
   '无效的 MCP 授权开关': 'Invalid MCP grant toggle',
   '只有 SSH 会话可以授权 MCP 访问': 'Only SSH sessions can be granted MCP access',
   'MCP 授权有效期必须在 1-525600 分钟之间': 'MCP grant TTL must be between 1 and 525600 minutes',
@@ -42,6 +73,8 @@ const EN: Record<string, string> = {
   '该会话未获得 MCP 访问授权': 'This session is not granted MCP access',
   '会话当前未连接，MCP 不会自动发起 SSH 连接': 'Session is not connected; MCP will not initiate an SSH connection automatically',
   '已关闭对话历史保存，无法继续该历史对话': 'History saving is off; cannot continue this historical conversation',
+  '附件与输入内容超出当前 Provider 的上下文预算，请删除或缩小附件后重试':
+    'Attachments and input exceed the current Provider context budget; remove or shrink attachments and retry',
   '目标对话不存在或不属于当前主机，请重新选择': 'The target conversation does not exist or does not belong to the current host; select again',
   '无效的工作区恢复设置': 'Invalid workspace restore setting',
   '无法可靠比较远端文件，已阻止从预览直接覆盖，请使用人工处理入口':
@@ -593,6 +626,14 @@ const EN: Record<string, string> = {
   '分组路径格式无效': 'Invalid group path',
   '分组顺序格式无效，已忽略': 'Invalid group order ignored',
   '未配置分组存储，已导入为未分组': 'Group storage unavailable; imported as ungrouped',
+  '运行已停止': 'Run stopped',
+  '系统终止，工具调用未执行': 'Terminated by system; tool call not executed',
+  '运行已停止，该工具调用未执行。': 'The run was stopped; this tool call was not executed.',
+  '该主机有 Agent 任务正在运行，请先停止或等待完成': 'This host has an Agent task running; stop it or wait for it to finish first',
+  '无效的运行状态筛选': 'Invalid run status filter',
+  '无效的验收状态筛选': 'Invalid verification status filter',
+  '无效的任务记录分页参数': 'Invalid task record pagination parameters',
+  '无效的任务详情参数': 'Invalid task detail parameters',
 }
 
 interface PatternRule {
@@ -601,6 +642,30 @@ interface PatternRule {
 }
 
 const PATTERNS: PatternRule[] = [
+  {
+    pattern: /^书签名称不能超过 (\d+) 个字符$/,
+    replace: (count) => `Bookmark names can contain up to ${count} characters.`
+  },
+  {
+    pattern: /^每个会话最多保存 (\d+) 条书签$/,
+    replace: (count) => `Each session supports up to ${count} bookmarks.`
+  },
+  {
+    pattern: /^该会话已有同名书签“(.*)”，请使用其他名称$/,
+    replace: (name) => `A bookmark named “${name}” already exists in this session. Choose another name.`
+  },
+  {
+    pattern: /^相同路径的书签已存在：“(.*)”，可直接修改该条目$/,
+    replace: (name) => `These paths are already saved in “${name}”. Edit that bookmark instead.`
+  },
+  {
+    pattern: /^远端目录已解析到其他位置：(.*)$/,
+    replace: (path) => `The remote folder now resolves to ${path}`
+  },
+  {
+    pattern: /^本地目录已解析到其他位置：(.*)$/,
+    replace: (path) => `The local folder now resolves to ${path}`
+  },
   {
     pattern: /^模型接口返回 HTTP (\d+)(.*)$/,
     replace: (code, detail) => `Model endpoint returned HTTP ${code}${detail}`

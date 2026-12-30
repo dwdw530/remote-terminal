@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type {
   AppearanceSettings,
   ResolvedTheme,
@@ -7,8 +7,11 @@ import type {
 } from '@shared/types'
 import {
   APPEARANCE_LIMITS,
-  DEFAULT_APPEARANCE_SETTINGS,
-  TERMINAL_FONT_FAMILIES
+  DEFAULT_BASE_APPEARANCE_SETTINGS,
+  DEFAULT_TERMINAL_PREFERENCE_SETTINGS,
+  TERMINAL_CURSOR_STYLES,
+  TERMINAL_FONT_FAMILIES,
+  TERMINAL_SCROLLBACK_OPTIONS
 } from '@shared/appearance'
 import { SEARCH_DECORATIONS, TERMINAL_PALETTES } from '@shared/appearanceTheme'
 import { TERMINAL_FONT_STACKS } from '../terminal/theme'
@@ -20,6 +23,12 @@ interface AppearanceSettingsSectionProps {
   onChange: (
     patch: Partial<AppearanceSettings>
   ) => Promise<{ ok: true } | { ok: false; error: string }>
+  /** Number of existing terminal panes whose scrollback cap differs from the new-terminal default. */
+  differingScrollbackCount?: number
+  /** Number of open terminal panes (excluding pending placeholders). */
+  openTerminalCount?: number
+  /** Scrolls the cursor & scrollback group into view when opened from a pane's gear button. */
+  focusTerminalPreferences?: boolean
 }
 
 function numberOptions({ min, max, step }: { min: number; max: number; step: number }): number[] {
@@ -44,6 +53,12 @@ const DENSITY_OPTIONS: Array<{ value: UiDensity; label: string }> = [
   { value: 'comfortable', label: '宽松' }
 ]
 
+const CURSOR_STYLE_LABELS: Record<(typeof TERMINAL_CURSOR_STYLES)[number], string> = {
+  bar: '竖线',
+  block: '方块',
+  underline: '下划线'
+}
+
 const ANSI_SWATCHES: Array<{ name: string; normal: keyof typeof TERMINAL_PALETTES.dark; bright: keyof typeof TERMINAL_PALETTES.dark }> = [
   { name: '黑', normal: 'black', bright: 'brightBlack' },
   { name: '红', normal: 'red', bright: 'brightRed' },
@@ -58,11 +73,19 @@ const ANSI_SWATCHES: Array<{ name: string; normal: keyof typeof TERMINAL_PALETTE
 export function AppearanceSettingsSection({
   settings,
   resolvedTheme,
-  onChange
+  onChange,
+  differingScrollbackCount = 0,
+  openTerminalCount = 0,
+  focusTerminalPreferences = false
 }: AppearanceSettingsSectionProps): React.JSX.Element {
   useLanguage()
   const [saving, setSaving] = useState(false)
   const [feedback, setFeedback] = useState('')
+
+  useEffect(() => {
+    if (!focusTerminalPreferences) return
+    document.getElementById('appearance-terminal-preferences')?.scrollIntoView({ block: 'start' })
+  }, [focusTerminalPreferences])
 
   async function save(
     patch: Partial<AppearanceSettings>,
@@ -83,6 +106,15 @@ export function AppearanceSettingsSection({
       setSaving(false)
     }
   }
+
+  const cursorSummary = `${t(CURSOR_STYLE_LABELS[settings.terminalCursorStyle])} · ${
+    settings.terminalCursorBlink ? t('闪烁') : t('常亮')
+  }`
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const previewAnimated = settings.terminalCursorBlink && !prefersReducedMotion
 
   const palette = TERMINAL_PALETTES[resolvedTheme]
   // ANSI black/bright black would vanish on the dark terminal background, so
@@ -150,6 +182,9 @@ export function AppearanceSettingsSection({
       </fieldset>
       <fieldset className="appearance-section" disabled={saving}>
         <legend>{t('终端文字')}</legend>
+        <p className="appearance-hint">
+          {t('终端外观设置对所有已打开和今后打开的终端生效。')}
+        </p>
         <label htmlFor="appearance-terminal-font-family">
           {t('终端字体')}
           <select
@@ -195,6 +230,100 @@ export function AppearanceSettingsSection({
           {t('终端内按 Ctrl＋滚轮调整，所有终端同步。')}
         </p>
       </fieldset>
+      <fieldset
+        className="appearance-section"
+        id="appearance-terminal-preferences"
+        disabled={saving}
+      >
+        <legend>{t('光标与回滚')}</legend>
+        <div className="form-grid">
+          <label htmlFor="appearance-terminal-cursor-style">
+            {t('光标形状')}
+            <select
+              id="appearance-terminal-cursor-style"
+              aria-describedby="appearance-cursor-hint"
+              value={settings.terminalCursorStyle}
+              onChange={(e) =>
+                void save(
+                  {
+                    terminalCursorStyle:
+                      e.target.value as AppearanceSettings['terminalCursorStyle']
+                  },
+                  '默认光标已更新'
+                )
+              }
+            >
+              {TERMINAL_CURSOR_STYLES.map((style) => (
+                <option key={style} value={style}>
+                  {t(CURSOR_STYLE_LABELS[style])}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="appearance-check" htmlFor="appearance-terminal-cursor-blink">
+            <input
+              id="appearance-terminal-cursor-blink"
+              type="checkbox"
+              checked={settings.terminalCursorBlink}
+              onChange={(e) =>
+                void save(
+                  { terminalCursorBlink: e.target.checked },
+                  '默认光标已更新'
+                )
+              }
+            />
+            {t('闪烁')}
+          </label>
+        </div>
+        <p id="appearance-cursor-hint" className="appearance-hint">
+          {t('所有终端立即采用新的默认光标。程序可临时改变光标。')}
+        </p>
+        <label htmlFor="appearance-terminal-scrollback">
+          {t('新终端回滚行数')}
+          <select
+            id="appearance-terminal-scrollback"
+            aria-describedby="appearance-scrollback-hint"
+            value={settings.terminalScrollbackLines}
+            onChange={(e) =>
+              void save(
+                { terminalScrollbackLines: Number(e.target.value) },
+                '已保存，新建终端时生效'
+              )
+            }
+          >
+            {TERMINAL_SCROLLBACK_OPTIONS.map((lines) => (
+              <option key={lines} value={lines}>
+                {lines.toLocaleString('en-US')} {t('行')}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p id="appearance-scrollback-hint" className="appearance-hint">
+          {t('每个终端单独保留，行数越多，占用的内存越多。')}
+        </p>
+        {openTerminalCount > 0 && differingScrollbackCount > 0 && (
+          <p className="appearance-hint" data-testid="appearance-scrollback-diff">
+            {t('{different} 个已打开的终端沿用原上限，重连也不变；本设置对新终端生效。', {
+              different: differingScrollbackCount
+            })}
+          </p>
+        )}
+        <div className="appearance-reset">
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            disabled={saving}
+            onClick={() =>
+              void save(DEFAULT_TERMINAL_PREFERENCE_SETTINGS, '已恢复本组默认值')
+            }
+          >
+            {t('恢复本组默认值')}
+          </button>
+          <span className="appearance-hint">
+            {t('仅重置光标形状、闪烁和新终端回滚行数，不清空任何终端输出。')}
+          </span>
+        </div>
+      </fieldset>
       <div
         className="appearance-preview"
         style={
@@ -216,7 +345,16 @@ export function AppearanceSettingsSection({
           <span className="appearance-preview-prompt">ops@remote:~$</span>
           {' ls\nconfig.yaml  logs/\n'}
           {t('中文显示 · 0123456789')}
+          <span
+            className={`appearance-preview-cursor cursor-${settings.terminalCursorStyle}${
+              previewAnimated ? ' is-blinking' : ''
+            }`}
+            aria-hidden="true"
+          />
         </pre>
+        <div className="appearance-hint" data-testid="appearance-cursor-summary">
+          {t('光标预览：{summary}', { summary: cursorSummary })}
+        </div>
         <div
           className="appearance-preview-ansi"
           style={{
@@ -295,12 +433,12 @@ export function AppearanceSettingsSection({
           type="button"
           className="btn-ghost btn-xs"
           disabled={saving}
-          onClick={() => void save(DEFAULT_APPEARANCE_SETTINGS, '已恢复默认外观')}
+          onClick={() => void save(DEFAULT_BASE_APPEARANCE_SETTINGS, '已恢复默认外观')}
         >
           {t('恢复外观默认值')}
         </button>
         <span className="appearance-hint">
-          {t('仅重置主题、密度、界面文字和终端字体字号行高；不影响语言、会话、凭据、日志、AI、MCP 或运行中任务。')}
+          {t('仅重置主题、密度、界面文字和终端字体字号行高；不影响光标与回滚、语言、会话、凭据、日志、AI、MCP 或运行中任务。')}
         </span>
       </div>
       <p className="appearance-feedback appearance-hint" role="status" aria-live="polite">

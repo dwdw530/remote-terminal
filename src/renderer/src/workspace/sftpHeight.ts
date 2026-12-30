@@ -10,6 +10,8 @@ export interface SftpLayoutInput {
   columnHeight: number
   /** Combined height of the header, status bar and any other open drawers. */
   otherHeight: number
+  /** Minimum terminal stage height to preserve; defaults to the original 160px. */
+  minTerminalHeight?: number
 }
 
 type StorageLike = {
@@ -74,7 +76,11 @@ export function sftpDrawerLimits(input: SftpLayoutInput): { min: number; max: nu
   // Keep the drawer's own minimum first; the terminal keeps its minimum only
   // while the remaining space allows it, and gives way otherwise.
   const min = Math.min(SFTP_HEIGHT_LIMITS.min, available)
-  const reserve = Math.min(SFTP_TERMINAL_MIN_HEIGHT, Math.max(0, available - min))
+  const requestedTerminalMin =
+    typeof input.minTerminalHeight === 'number' && Number.isFinite(input.minTerminalHeight)
+      ? Math.max(0, input.minTerminalHeight)
+      : SFTP_TERMINAL_MIN_HEIGHT
+  const reserve = Math.min(requestedTerminalMin, Math.max(0, available - min))
   const max = Math.max(min, Math.min(SFTP_HEIGHT_LIMITS.max, available - reserve))
   return { min, max }
 }

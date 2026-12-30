@@ -41,13 +41,16 @@ import { sftpConnection } from './sftp/connection'
 import { sftpManager } from './sftp/manager'
 import {
   agentRunner,
+  contextAttachmentStore,
   recoverInterruptedRuns,
+  setMonitorCachedSnapshotProvider,
   setMonitorSnapshotProvider,
   setNetworkContextProvider
 } from './ai/runtime'
 import { destroyTray, ensureTray, isQuitting, refreshTrayMenu, setQuitting } from './tray'
 import { applyAppMenu, refreshAppMenu } from './menu'
 import {
+  promptCloseActionDialog,
   requestAppExit,
   setExitGuardProvider,
   setExitQuitHandler
@@ -55,6 +58,7 @@ import {
 import { AppearanceController } from './appearance'
 import { THEME_COLORS } from '@shared/appearanceTheme'
 import { pickAppearanceSettings } from '@shared/appearance'
+import { setBookmarkDbProvider } from './store/bookmarks'
 import {
   createUpdateController,
   fetchGithubLatestRelease,
@@ -86,6 +90,7 @@ async function getMonitorSnapshotForAi(sessionId: string, refresh: boolean) {
   return monitorManager.refresh(sessionId)
 }
 setMonitorSnapshotProvider(getMonitorSnapshotForAi)
+setMonitorCachedSnapshotProvider((sessionId) => monitorManager.getSnapshot(sessionId))
 
 /**
  * Read-only network topology for the built-in Agent and MCP tools.
@@ -162,6 +167,14 @@ function createWindow(): void {
   })
 
   // Block in-page navigation away from the bundled renderer.
+  // Captured attachment tokens belong to one renderer document; a reload drops them.
+  win.webContents.on('did-start-loading', () => {
+    contextAttachmentStore.discardAll()
+  })
+  win.webContents.on('render-process-gone', () => {
+    contextAttachmentStore.discardAll()
+  })
+
   win.webContents.on('will-navigate', (event, url) => {
     const devUrl = process.env['ELECTRON_RENDERER_URL']
     const allowed = devUrl ? url.startsWith(devUrl) : url.startsWith('file://')
@@ -193,35 +206,22 @@ function createWindow(): void {
     }
     // Ask mode: default to minimizing to tray so an accidental click never kills sessions.
     event.preventDefault()
-    void dialog
-      .showMessageBox(win, {
-        type: 'question',
-        title: tr('关闭主窗口'),
-        message: tr('关闭窗口时希望如何处理？'),
-        detail: tr('选择“最小化到托盘”会在后台保留 SSH 连接与正在运行的任务；选择“退出程序”会结束所有连接。'),
-        buttons: [tr('最小化到托盘'), tr('退出程序'), tr('取消')],
-        defaultId: 0,
-        cancelId: 2,
-        checkboxLabel: tr('记住我的选择'),
-        checkboxChecked: false,
-        noLink: true
-      })
-      .then((result) => {
-        if (result.response === 2 || win.isDestroyed()) return
-        if (result.checkboxChecked) {
-          try {
-            updateSettings({ closeAction: result.response === 1 ? 'exit' : 'tray' })
-          } catch {
-            // Persisting the preference is best-effort.
-          }
+    void promptCloseActionDialog(win).then(({ response, remember }) => {
+      if (response === 'cancel' || win.isDestroyed()) return
+      if (remember) {
+        try {
+          updateSettings({ closeAction: response === 'exit' ? 'exit' : 'tray' })
+        } catch {
+          // Persisting the preference is best-effort.
         }
-        if (result.response === 1) {
-          requestAppExit('window')
-        } else {
-          win.hide()
-          ensureTray()
-        }
-      })
+      }
+      if (response === 'exit') {
+        requestAppExit('window')
+      } else {
+        win.hide()
+        ensureTray()
+      }
+    })
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
@@ -282,6 +282,7 @@ if (!gotLock) {
     })
     setSessionActivityProvider((sessionId) => sshPool.status(sessionId) !== 'disconnected')
     setSessionGroupDbProvider(() => getDb())
+    setBookmarkDbProvider(() => getDb())
     setEfficiencyDbProvider(() => getDb())
     setPortForwardDbProvider(() => getDb())
     setMcpDbProvider(() => getDb())
@@ -322,24 +323,24 @@ if (!gotLock) {
         return terminalId ? terminalManager.readCleanBuffer(terminalId, maxChars) : ''
       },
       sftp: {
-        readFile: async (sessionId, path, maxBytes, encoding) => {
-          const sftp = await sftpConnection.getChannel(sessionId)
-          const buffer = await readRemoteFile(sftp, path, maxBytes)
-          const decoded = decodeTextBuffer(buffer, encoding)
-          return { content: decoded.content, encoding: decoded.encoding }
-        },
-        listDir: async (sessionId, path) => {
-          const sftp = await sftpConnection.getChannel(sessionId)
-          const entries = await readdirRemote(sftp, path)
-          return entries
-            .filter((entry) => entry.filename !== '.' && entry.filename !== '..')
-            .map((entry) => ({
-              filename: entry.filename,
-              isDirectory: entry.attrs.isDirectory,
-              isSymlink: entry.attrs.isSymlink,
-              size: entry.attrs.size
-            }))
-        }
+        readFile: (sessionId, path, maxBytes, encoding) =>
+          sftpConnection.withChannel(sessionId, async (sftp) => {
+            const buffer = await readRemoteFile(sftp, path, maxBytes)
+            const decoded = decodeTextBuffer(buffer, encoding)
+            return { content: decoded.content, encoding: decoded.encoding }
+          }),
+        listDir: (sessionId, path) =>
+          sftpConnection.withChannel(sessionId, async (sftp) => {
+            const entries = await readdirRemote(sftp, path)
+            return entries
+              .filter((entry) => entry.filename !== '.' && entry.filename !== '..')
+              .map((entry) => ({
+                filename: entry.filename,
+                isDirectory: entry.attrs.isDirectory,
+                isSymlink: entry.attrs.isSymlink,
+                size: entry.attrs.size
+              }))
+          })
       },
       getMonitorSnapshot: getMonitorSnapshotForAi
     }

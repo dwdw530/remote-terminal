@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import type { SessionRecord, TerminalLogState } from '@shared/types'
 import { terminalRegistry, type PaneSnapshot } from '../terminal/registry'
 import type { SplitDirection } from '../workspace/layout'
+import { Icon } from './Icons'
+import { PopMenu, PopMenuItem } from './PopMenu'
 import { t, useLanguage } from '../i18n'
 
 interface TerminalPaneProps {
@@ -26,6 +28,10 @@ interface TerminalPaneProps {
   onPasteClipboard?: (paneId: string) => void
   onPasteText?: (paneId: string, text: string) => void
   onQuickFind?: () => void
+  /** Opens the shared global appearance settings (terminal settings apply to all panes). */
+  onOpenTerminalSettings?: () => void
+  /** New-terminal scrollback default currently confirmed in settings. */
+  newTerminalScrollback?: number
   isSyncTarget?: boolean
 }
 
@@ -89,14 +95,15 @@ function PendingConnectView({
         <div className="pane-bar-right">
           <button
             type="button"
-            className="icon-btn danger"
+            className="icon-btn danger pane-close-btn"
             title={t('关闭窗格')}
+            aria-label={t('关闭窗格')}
             onClick={(e) => {
               e.stopPropagation()
               onClose()
             }}
           >
-            ×
+            <Icon name="close" />
           </button>
         </div>
       </div>
@@ -139,12 +146,16 @@ export function TerminalPane({
   onPasteClipboard,
   onPasteText,
   onQuickFind,
+  onOpenTerminalSettings,
+  newTerminalScrollback = 0,
   isSyncTarget = false
 }: TerminalPaneProps): React.JSX.Element {
   useLanguage()
   const slotRef = useRef<HTMLDivElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const findButtonRef = useRef<HTMLButtonElement | null>(null)
   const connectingRef = useRef(false)
+  const [showInfo, setShowInfo] = useState(false)
 
   const pending = pendingConnect === true
   const instance = pending ? null : terminalRegistry.getOrCreate(paneId, sessionId)
@@ -160,7 +171,8 @@ export function TerminalPane({
           terminalId: null,
           searchResultIndex: -1,
           searchResultCount: 0,
-          hasOutput: false
+          hasOutput: false,
+          scrollbackLines: newTerminalScrollback
         }
   )
   const [logState, setLogState] = useState<TerminalLogState | null>(null)
@@ -231,11 +243,28 @@ export function TerminalPane({
     }
   }, [instance])
 
-  // Refit & refocus when tab becomes visible or pane becomes active.
+  // Refit when the tab becomes visible; focus the terminal only when the user
+  // actively returns to this pane (never on search/settings/background updates).
+  const wasActiveRef = useRef(false)
   useEffect(() => {
     if (!instance || !isTabVisible) return
+    const id = requestAnimationFrame(() => instance.fit())
+    return () => cancelAnimationFrame(id)
+  }, [instance, isTabVisible])
+
+  useEffect(() => {
+    if (!instance || !isTabVisible) {
+      wasActiveRef.current = false
+      return
+    }
+    const wasActive = wasActiveRef.current
+    wasActiveRef.current = isActive
+    if (!isActive || wasActive || searchOpen) return
+    const active = document.activeElement as HTMLElement | null
+    const pane = slotRef.current?.closest('.term-pane')
+    // Do not steal focus from a control inside this pane (toolbar, search bar).
+    if (active && pane && pane.contains(active)) return
     const id = requestAnimationFrame(() => {
-      instance.fit()
       if (isActive && !searchOpen) instance.focus()
     })
     return () => cancelAnimationFrame(id)
@@ -272,7 +301,10 @@ export function TerminalPane({
   function closeSearch(): void {
     onToggleSearch(false)
     instance?.clearSearch()
-    instance?.focus()
+    // Return focus to the control that opened search instead of the terminal.
+    requestAnimationFrame(() => {
+      if (findButtonRef.current?.isConnected) findButtonRef.current.focus({ preventScroll: true })
+    })
   }
 
   function handleContextMenu(e: React.MouseEvent): void {
@@ -397,123 +429,165 @@ export function TerminalPane({
           )}
           <span className="pane-title" title={title}>{title}</span>
           {endpoint && <span className="pane-endpoint mono" title={endpoint}>{endpoint}</span>}
-          <span className="pane-chip mono" title={t('当前渲染器与终端尺寸')}>
-            {snap.renderer.toUpperCase()} · {snap.cols}×{snap.rows}
-          </span>
+          {logState?.recording && (
+            <span
+              className="pane-rec-badge"
+              role="status"
+              title={t('正在记录终端日志：{path}', { path: logState.filePath ?? '' })}
+            >
+              ● REC {formatBytes(logState.bytesWritten)}
+            </span>
+          )}
+          {logState?.error && (
+            <span className="pane-rec-badge is-error" role="status" title={logState.error}>
+              {t('日志失败')}
+            </span>
+          )}
         </div>
         <div className="pane-bar-right">
           <button
+            ref={findButtonRef}
             type="button"
-            className={`icon-btn log-btn ${logState?.recording ? 'recording' : ''} ${
-              logState?.error ? 'has-error' : ''
-            }`}
-            title={
-              logState?.error
-                ? t('日志记录失败：{error}', { error: logState.error })
-                : logState?.recording
-                  ? t('点击停止日志记录：{path}', { path: logState.filePath ?? '' })
-                  : t('开始记录终端日志')
-            }
-            disabled={!snap.terminalId}
-            onClick={(e) => {
-              e.stopPropagation()
-              onFocus()
-              void toggleLog()
-            }}
-          >
-            {logState?.recording
-              ? `● ${formatBytes(logState.bytesWritten)}`
-              : logState?.filePath
-                ? t('日志') + ' ✓'
-                : t('日志')}
-          </button>
-          {logState?.filePath && (
-            <button
-              type="button"
-              className="icon-btn"
-              title={t('打开日志所在目录')}
-              onClick={(e) => {
-                e.stopPropagation()
-                void openLogDir()
-              }}
-            >
-              {t('目录')}
-            </button>
-          )}
-          <button
-            type="button"
-            className="icon-btn"
-            title={t('AI 诊断 (Ctrl+Shift+A)')}
-            onClick={(e) => {
-              e.stopPropagation()
-              onFocus()
-              onAiDiagnose?.(instance.term.getSelection() || null)
-            }}
-          >
-            {t('AI 诊断')}
-          </button>
-          <button
-            type="button"
-            className={`icon-btn ${searchOpen ? 'active' : ''}`}
+            className={`icon-btn pane-tool-btn ${searchOpen ? 'active' : ''}`}
             title={t('查找 (Ctrl+Shift+F)')}
+            aria-label={t('查找')}
+            aria-expanded={searchOpen}
             onClick={(e) => {
               e.stopPropagation()
               onFocus()
               onToggleSearch(!searchOpen)
             }}
           >
-            {t('查找')}
+            <Icon name="search" />
+            <span className="pane-label">{t('查找')}</span>
           </button>
-          <button
-            type="button"
-            className="icon-btn"
-            title={t('左右分屏 (Ctrl+Shift+D)')}
-            onClick={(e) => {
-              e.stopPropagation()
-              onFocus()
-              onSplit('horizontal')
-            }}
-          >
-            {t('左右分屏')}
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            title={t('上下分屏 (Ctrl+Shift+E)')}
-            onClick={(e) => {
-              e.stopPropagation()
-              onFocus()
-              onSplit('vertical')
-            }}
-          >
-            {t('上下分屏')}
-          </button>
-          {(snap.status === 'disconnected' || snap.status === 'error') && (
-            <button
-              type="button"
-              className="icon-btn accent"
-              title={t('保留历史滚动并重新连接')}
-              onClick={(e) => {
-                e.stopPropagation()
-                void instance.connect(true)
+          <PopMenu label={t('分屏')} icon="split" title={t('分屏')} testId="pane-split-menu">
+            <PopMenuItem
+              icon="split"
+              label="左右分屏"
+              title={t('左右分屏 (Ctrl+Shift+D)')}
+              testId="pane-split-horizontal"
+              onClick={() => {
+                onFocus()
+                onSplit('horizontal')
               }}
-            >
-              {t('重连')}
-            </button>
-          )}
+            />
+            <PopMenuItem
+              icon="split"
+              label="上下分屏"
+              title={t('上下分屏 (Ctrl+Shift+E)')}
+              testId="pane-split-vertical"
+              onClick={() => {
+                onFocus()
+                onSplit('vertical')
+              }}
+            />
+          </PopMenu>
           <button
             type="button"
-            className="icon-btn danger"
+            className="icon-btn pane-tool-btn"
+            title={t('终端设置（对所有终端生效）')}
+            aria-label={t('终端设置')}
+            data-testid="pane-terminal-settings"
+            onClick={(e) => {
+              e.stopPropagation()
+              onOpenTerminalSettings?.()
+            }}
+          >
+            <Icon name="settings" />
+            <span className="pane-label">{t('终端设置')}</span>
+          </button>
+          <PopMenu
+            label={t('更多终端操作')}
+            icon="more"
+            iconOnly
+            title={t('更多终端操作')}
+            testId="pane-more-menu"
+          >
+            <PopMenuItem
+              icon="agent"
+              label="AI 诊断"
+              title={t('AI 诊断 (Ctrl+Shift+A)')}
+              testId="pane-ai-diagnose"
+              onClick={() => {
+                onFocus()
+                onAiDiagnose?.(instance.term.getSelection() || null)
+              }}
+            />
+            <PopMenuItem
+              icon="file"
+              label={logState?.recording ? '停止日志记录' : '开始记录终端日志'}
+              title={
+                logState?.error
+                  ? t('日志记录失败：{error}', { error: logState.error })
+                  : t('记录当前终端输出到本地日志文件')
+              }
+              disabled={!snap.terminalId}
+              testId="pane-toggle-log"
+              onClick={() => {
+                onFocus()
+                void toggleLog()
+              }}
+            />
+            {logState?.filePath && (
+              <PopMenuItem
+                icon="folder"
+                label="打开日志目录"
+                testId="pane-open-log-dir"
+                onClick={() => void openLogDir()}
+              />
+            )}
+            <PopMenuItem
+              icon="server"
+              label={showInfo ? '隐藏连接信息' : '连接与渲染信息'}
+              testId="pane-toggle-info"
+              onClick={() => setShowInfo((v) => !v)}
+            />
+            {(snap.status === 'disconnected' || snap.status === 'error') && (
+              <PopMenuItem
+                icon="refresh"
+                label="重连"
+                title={t('保留历史滚动并重新连接')}
+                testId="pane-reconnect"
+                onClick={() => void instance.connect(true)}
+              />
+            )}
+          </PopMenu>
+          <span className="pane-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="icon-btn pane-tool-btn pane-close-btn danger"
             title={t('关闭窗格')}
+            aria-label={t('关闭窗格')}
+            data-testid="pane-close"
             onClick={(e) => {
               e.stopPropagation()
               onClose()
             }}
           >
-            ×
+            <Icon name="close" />
+            <span className="pane-label">{t('关闭')}</span>
           </button>
         </div>
       </div>
+
+      {showInfo && (
+        <div className="pane-info-strip mono" role="status" data-testid="pane-info-strip">
+          <span>{t('会话')}：{title}</span>
+          {endpoint && <span>{t('连接')}：{endpoint}</span>}
+          <span>{t('状态')}：{t(statusLabel[snap.status])}</span>
+          <span>{t('渲染器')}：{snap.renderer.toUpperCase()} · {snap.cols}×{snap.rows}</span>
+          {newTerminalScrollback > 0 && (
+            <span data-testid="pane-scrollback-info">
+              {t('本窗格上限 {current} 行 · 新终端默认 {next} 行', {
+                current: snap.scrollbackLines.toLocaleString('en-US'),
+                next: newTerminalScrollback.toLocaleString('en-US')
+              })}
+            </span>
+          )}
+          {logState?.filePath && <span>{t('日志')}：{logState.filePath}</span>}
+        </div>
+      )}
 
       {(snap.status === 'disconnected' || snap.status === 'error') && (
         <div className={`pane-banner banner-${snap.status}`}>

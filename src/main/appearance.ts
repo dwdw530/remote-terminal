@@ -5,7 +5,10 @@ import type {
   ResolvedTheme,
   ThemeMode
 } from '../shared/types'
-import { pickAppearanceSettings } from '../shared/appearance.ts'
+import {
+  pickAppearanceSettings,
+  sameAppearancePreferences
+} from '../shared/appearance.ts'
 
 export interface NativeThemeLike {
   themeSource: string
@@ -77,7 +80,7 @@ export class AppearanceController {
     const previous = this.snapshot
     if (
       previous.resolvedTheme === resolvedTheme &&
-      samePreferences(previous.preferences, preferences)
+      sameAppearancePreferences(previous.preferences, preferences)
     ) {
       return this.getSnapshot()
     }
@@ -130,15 +133,4 @@ export class AppearanceController {
     if (mode === 'light') return 'light'
     return this.nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
   }
-}
-
-function samePreferences(a: AppearanceSettings, b: AppearanceSettings): boolean {
-  return (
-    a.themeMode === b.themeMode &&
-    a.uiDensity === b.uiDensity &&
-    a.uiFontSize === b.uiFontSize &&
-    a.terminalFontFamily === b.terminalFontFamily &&
-    a.terminalFontSize === b.terminalFontSize &&
-    a.terminalLineHeight === b.terminalLineHeight
-  )
 }

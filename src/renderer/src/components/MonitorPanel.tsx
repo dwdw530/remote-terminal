@@ -16,6 +16,10 @@ interface MonitorPanelProps {
   menuTarget?: { id: string } | null
   onClose: () => void
   onNotice?: (text: string, tone?: 'info' | 'error') => void
+  /** Explicit user action: attach the selected session's current monitor snapshot to the Agent. */
+  onAttachToAgent?: (sessionId: string) => void
+  /** Hidden by the unified bottom tool area; stays mounted so state survives switching. */
+  hidden?: boolean
 }
 
 interface ChartSeries {
@@ -181,7 +185,9 @@ export function MonitorPanel({
   pendingOnlySessionIds,
   menuTarget,
   onClose,
-  onNotice
+  onNotice,
+  onAttachToAgent,
+  hidden = false
 }: MonitorPanelProps): React.JSX.Element {
   useLanguage()
   const sshSessions = useMemo(() => sessions.filter((s) => s.type === 'ssh'), [sessions])
@@ -255,6 +261,8 @@ export function MonitorPanel({
       setSnapshot(null)
       return
     }
+    // Keep the last snapshot while hidden, but stop sampling until visible again.
+    if (hidden) return
     let active = true
     const start = (): void => {
       if (!active || document.visibilityState !== 'visible') return
@@ -278,7 +286,7 @@ export function MonitorPanel({
       document.removeEventListener('visibilitychange', onVisibility)
       stop()
     }
-  }, [selectedSessionId, subscriberId, pendingOnlySet])
+  }, [selectedSessionId, subscriberId, pendingOnlySet, hidden])
 
   async function handleRefresh(): Promise<void> {
     if (!selectedSessionId || refreshing) return
@@ -393,7 +401,10 @@ export function MonitorPanel({
   const showEmptyView = status === 'disconnected' || status === 'unsupported'
 
   return (
-    <section className="monitor-drawer" style={{ height: `${height}px` }}>
+    <section
+      className={`monitor-drawer${hidden ? ' is-dock-hidden' : ''}`}
+      style={{ height: `${height}px` }}
+    >
       <div
         className="monitor-resize-handle"
         onMouseDown={startHeightDrag}
@@ -436,6 +447,15 @@ export function MonitorPanel({
             onClick={() => void handleRefresh()}
           >
             {refreshing ? t('刷新中…') : t('刷新')}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            disabled={!selectedSessionId}
+            title={t('附加一次当前监控快照到 Agent；不会启动持续监控或自动连接')}
+            onClick={() => onAttachToAgent?.(selectedSessionId)}
+          >
+            {t('附加到 Agent')}
           </button>
           <button type="button" className="icon-btn" onClick={onClose} title={t('收起监控面板')}>
             {t('收起 ×')}

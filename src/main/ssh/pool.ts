@@ -126,6 +126,19 @@ export class SshPool extends EventEmitter {
     return entry.client
   }
 
+  /** Holds an existing connection for a task without ever opening or reconnecting it. */
+  retainConnected(sessionId: string): (() => void) | null {
+    const entry = this.entries.get(sessionId)
+    if (!entry || entry.state !== 'connected') return null
+    entry.refs += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (this.entries.get(sessionId) === entry) this.release(sessionId)
+    }
+  }
+
   /**
    * Explicitly connects a session and holds it open until disconnect() is called,
    * even when transient exec channels release their references.

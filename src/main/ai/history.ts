@@ -6,8 +6,17 @@ import type {
   AiConversationSummary,
   AiHistoryMessage,
   AiHistorySnapshot,
-  AiMessagePage
+  AiMessagePage,
+  AiRunStatus,
+  AiStopReason,
+  AiTaskPage,
+  AiTaskRecordDetail,
+  AiTaskRecordSummary,
+  AiTaskRecordVerificationStatus,
+  AiTaskRunStatusFilter,
+  AiTaskVerificationFilter
 } from '@shared/types'
+import { parseTaskSummary } from './taskRecord.ts'
 
 /**
  * History persistence. Uses an injected DB provider so the module stays free of
@@ -66,8 +75,58 @@ const CONVERSATION_PAGE_MAX = 50
 const MESSAGE_PAGE_DEFAULT = 30
 const MESSAGE_PAGE_MAX = 100
 const MAX_MATCH_IDS_PER_CONVERSATION = 2000
+const TASK_PAGE_DEFAULT = 30
+const TASK_PAGE_MAX = 50
+const MAX_TASK_QUERY_LENGTH = 128
+const MAX_TASK_QUESTION_CHARS = 8000
 const MESSAGE_ROLES_SQL = "('user', 'assistant', 'tool')"
 const SEARCH_ROLES_SQL = "('user', 'assistant')"
+const TASK_RUN_STATUS_SET = new Set<AiRunStatus>([
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+  'interrupted',
+  'max_steps'
+])
+const TASK_STOP_REASON_SET = new Set<AiStopReason>([
+  'user_stop',
+  'disconnected',
+  'session_deleted',
+  'time_limit',
+  'round_limit',
+  'app_restart'
+])
+const TASK_VERIFICATION_STATUS_SET = new Set<AiTaskRecordVerificationStatus>([
+  'passed',
+  'failed',
+  'unverified',
+  'not_configured'
+])
+
+const taskColumnCache = new WeakMap<object, boolean>()
+
+/** True when ai_runs has the v7 task-record columns (false for pre-migration test DBs). */
+function hasTaskColumns(db: HistoryDb): boolean {
+  const key = db as unknown as object
+  const cached = taskColumnCache.get(key)
+  if (cached !== undefined) return cached
+  let ok = false
+  try {
+    const cols = db.prepare("PRAGMA table_info('ai_runs')").all() as Array<{ name?: string }>
+    const names = new Set(cols.map((c) => c.name))
+    ok =
+      names.has('conversation_id') &&
+      names.has('user_message_id') &&
+      names.has('verification_status') &&
+      names.has('stop_reason') &&
+      names.has('task_summary_json')
+  } catch {
+    ok = false
+  }
+  taskColumnCache.set(key, ok)
+  return ok
+}
 
 function requireSessionId(sessionId: unknown): string {
   if (typeof sessionId !== 'string' || !sessionId.trim()) {
@@ -422,15 +481,29 @@ export function createConversation(sessionId: unknown, title?: unknown): AiConve
   }
 }
 
-/** Deletes a conversation and its messages. Returns true when a row was removed. */
-export function deleteConversation(conversationId: unknown): boolean {
+/** Deletes a conversation and its messages (plus associated task records when available). */
+export function deleteConversation(conversationId: unknown, sessionId?: unknown): boolean {
   if (typeof conversationId !== 'string' || !conversationId.trim()) {
     throw new Error('缺少对话 ID')
   }
   const id = conversationId.trim()
   const db = getHistoryDb()
+  const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+  if (sid) {
+    const owner = db
+      .prepare('SELECT id FROM ai_conversations WHERE id = ? AND session_id = ?')
+      .get(id, sid) as { id: string } | undefined
+    if (!owner) return false
+  }
   db.exec('BEGIN')
   try {
+    if (hasTaskColumns(db)) {
+      if (sid) {
+        db.prepare('DELETE FROM ai_runs WHERE conversation_id = ? AND session_id = ?').run(id, sid)
+      } else {
+        db.prepare('DELETE FROM ai_runs WHERE conversation_id = ?').run(id)
+      }
+    }
     db.prepare('DELETE FROM ai_messages WHERE conversation_id = ?').run(id)
     const res = db.prepare('DELETE FROM ai_conversations WHERE id = ?').run(id)
     db.exec('COMMIT')
@@ -706,6 +779,11 @@ export function clearHistory(sessionId: unknown): boolean {
     .all(sid) as unknown as Array<{ id: string }>
   db.exec('BEGIN')
   try {
+    // New task records associated with this host are removed with its history.
+    // Legacy rows without a verified association are left untouched.
+    if (hasTaskColumns(db)) {
+      db.prepare('DELETE FROM ai_runs WHERE session_id = ? AND conversation_id IS NOT NULL').run(sid)
+    }
     for (const { id } of ids) {
       db.prepare('DELETE FROM ai_messages WHERE conversation_id = ?').run(id)
     }
@@ -716,4 +794,264 @@ export function clearHistory(sessionId: unknown): boolean {
     throw err
   }
   return true
+}
+
+/* ------------------------------------------------------------------ */
+/* D2b: read-only task records (task summaries of finished runs)       */
+/* ------------------------------------------------------------------ */
+
+interface TaskRow {
+  id: string
+  session_id: string
+  conversation_id: string
+  user_message_id: number
+  status: string
+  stop_reason: string | null
+  verification_status: string | null
+  started_at: string
+  ended_at: string | null
+  task_summary_json: string | null
+  msg_id?: number | null
+  question_content?: string | null
+}
+
+const TASK_SELECT = `
+  SELECT r.id, r.session_id, r.conversation_id, r.user_message_id, r.status, r.stop_reason,
+         r.verification_status, r.started_at, r.ended_at, r.task_summary_json,
+         m.id AS msg_id, m.content AS question_content
+  FROM ai_runs r
+  JOIN ai_conversations c
+    ON c.id = r.conversation_id AND c.session_id = r.session_id
+  LEFT JOIN ai_messages m
+    ON m.id = r.user_message_id
+   AND m.conversation_id = r.conversation_id
+   AND m.role = 'user'
+`
+
+function parseTaskRunStatusFilter(value: unknown): AiTaskRunStatusFilter {
+  if (value === undefined || value === null || value === '' || value === 'all') return 'all'
+  if (typeof value === 'string' && TASK_RUN_STATUS_SET.has(value as AiRunStatus)) {
+    return value as AiRunStatus
+  }
+  throw new Error('无效的运行状态筛选')
+}
+
+function parseTaskVerificationFilter(value: unknown): AiTaskVerificationFilter {
+  if (value === undefined || value === null || value === '' || value === 'all') return 'all'
+  if (
+    value === 'passed' ||
+    value === 'failed' ||
+    value === 'unverified' ||
+    value === 'not_configured'
+  ) {
+    return value
+  }
+  throw new Error('无效的验收状态筛选')
+}
+
+interface TaskCursor {
+  startedAt: string
+  id: string
+}
+
+function decodeTaskCursor(raw: unknown): TaskCursor | null {
+  const obj = decodeCursorObject(raw)
+  if (!obj) return null
+  if (
+    typeof obj.s !== 'string' ||
+    typeof obj.i !== 'string' ||
+    !obj.s ||
+    !obj.i ||
+    obj.s.length > 64 ||
+    obj.i.length > 128
+  ) {
+    throw new Error('无效的分页游标')
+  }
+  return { startedAt: obj.s, id: obj.i }
+}
+
+function toTaskSummary(row: TaskRow): AiTaskRecordSummary {
+  const { summary } = parseTaskSummary(row.task_summary_json)
+  const item: AiTaskRecordSummary = {
+    runId: row.id,
+    sessionId: row.session_id,
+    conversationId: row.conversation_id,
+    userMessageId: Number(row.user_message_id),
+    questionSnippet:
+      row.msg_id === null || row.msg_id === undefined
+        ? ''
+        : makeSnippet(row.question_content),
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    status: (TASK_RUN_STATUS_SET.has(row.status as AiRunStatus)
+      ? row.status
+      : 'failed') as AiRunStatus
+  }
+  if (row.stop_reason && TASK_STOP_REASON_SET.has(row.stop_reason as AiStopReason)) {
+    item.stopReason = row.stop_reason as AiStopReason
+  }
+  if (
+    row.verification_status &&
+    TASK_VERIFICATION_STATUS_SET.has(row.verification_status as AiTaskRecordVerificationStatus)
+  ) {
+    item.verificationStatus = row.verification_status as AiTaskRecordVerificationStatus
+    const v = summary?.verification
+    if (
+      v &&
+      (item.verificationStatus === 'passed' ||
+        item.verificationStatus === 'failed' ||
+        item.verificationStatus === 'unverified')
+    ) {
+      item.verificationPassed = v.passed
+      item.verificationTotal = v.total
+    }
+  }
+  if (summary?.incomplete === true) item.recordIncomplete = true
+  return item
+}
+
+/**
+ * Lists one page of finished task records for a host. Only rows with a verified
+ * conversation + user-message association are visible; legacy rows (NULL link
+ * columns) and records whose conversation belongs to another host never appear.
+ */
+export function listTaskPage(input: unknown): AiTaskPage {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('无效的任务记录分页参数')
+  }
+  const o = input as Record<string, unknown>
+  const sid = requireSessionId(o.sessionId)
+  if (o.query !== undefined && typeof o.query !== 'string') throw new Error('无效的搜索词')
+  const query = (typeof o.query === 'string' ? o.query : '').trim()
+  if (query.length > MAX_TASK_QUERY_LENGTH) throw new Error('搜索词过长')
+  const runStatus = parseTaskRunStatusFilter(o.runStatus)
+  const verificationFilter = parseTaskVerificationFilter(o.verificationFilter)
+  const limit = parseLimit(o.limit, TASK_PAGE_DEFAULT, TASK_PAGE_MAX)
+  const cursor = decodeTaskCursor(o.cursor)
+  const db = getHistoryDb()
+  if (!hasTaskColumns(db)) return { tasks: [], nextCursor: null, total: 0 }
+
+  const where: string[] = [
+    'r.session_id = ?',
+    "r.status <> 'running'",
+    'r.conversation_id IS NOT NULL',
+    'r.user_message_id IS NOT NULL'
+  ]
+  const params: unknown[] = [sid]
+  if (runStatus !== 'all') {
+    where.push('r.status = ?')
+    params.push(runStatus)
+  }
+  if (verificationFilter !== 'all') {
+    where.push('r.verification_status = ?')
+    params.push(verificationFilter)
+  }
+  if (query) {
+    where.push('m.id IS NOT NULL AND instr(lower(m.content), lower(?)) > 0')
+    params.push(query)
+  }
+  const whereSql = `WHERE ${where.join(' AND ')}`
+  const totalRow = db
+    .prepare(`SELECT COUNT(*) AS total ${TASK_FROM_SQL} ${whereSql}`)
+    .get(...params) as { total?: number } | undefined
+  const total = Number(totalRow?.total ?? 0)
+
+  const cursorSql = cursor
+    ? 'AND (r.started_at < ? OR (r.started_at = ? AND r.id < ?))'
+    : ''
+  const cursorParams = cursor ? [cursor.startedAt, cursor.startedAt, cursor.id] : []
+  const rows = db
+    .prepare(
+      `${TASK_SELECT}
+       ${whereSql} ${cursorSql}
+       ORDER BY r.started_at DESC, r.id DESC
+       LIMIT ?`
+    )
+    .all(...params, ...cursorParams, limit + 1) as unknown as TaskRow[]
+  const pageRows = rows.slice(0, limit)
+  let nextCursor: string | null = null
+  if (rows.length > limit) {
+    const last = pageRows[pageRows.length - 1]
+    if (last) nextCursor = encodeCursor({ s: last.started_at, i: last.id })
+  }
+  return {
+    tasks: pageRows.map(toTaskSummary),
+    nextCursor,
+    total
+  }
+}
+
+const TASK_FROM_SQL = `
+  FROM ai_runs r
+  JOIN ai_conversations c
+    ON c.id = r.conversation_id AND c.session_id = r.session_id
+  LEFT JOIN ai_messages m
+    ON m.id = r.user_message_id
+   AND m.conversation_id = r.conversation_id
+   AND m.role = 'user'
+`
+
+/**
+ * Reads one task record detail for a host. Returns null when the run is missing,
+ * belongs to another host, or lacks a verified conversation/user-message link.
+ */
+export function getTaskDetail(input: unknown): AiTaskRecordDetail | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('无效的任务详情参数')
+  }
+  const o = input as Record<string, unknown>
+  const sid = requireSessionId(o.sessionId)
+  const runId = typeof o.runId === 'string' ? o.runId.trim() : ''
+  if (!runId || runId.length > 128) throw new Error('无效的运行 ID')
+  const db = getHistoryDb()
+  if (!hasTaskColumns(db)) return null
+  const row = db
+    .prepare(
+      `${TASK_SELECT}
+       WHERE r.id = ? AND r.session_id = ?
+         AND r.conversation_id IS NOT NULL
+         AND r.user_message_id IS NOT NULL`
+    )
+    .get(runId, sid) as TaskRow | undefined
+  if (!row) return null
+  const { summary, corrupt } = parseTaskSummary(row.task_summary_json)
+  const questionAvailable = row.msg_id !== null && row.msg_id !== undefined
+  const detail: AiTaskRecordDetail = {
+    runId: row.id,
+    sessionId: row.session_id,
+    conversationId: row.conversation_id,
+    userMessageId: Number(row.user_message_id),
+    question:
+      questionAvailable && typeof row.question_content === 'string'
+        ? row.question_content.slice(0, MAX_TASK_QUESTION_CHARS)
+        : '',
+    questionAvailable,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    status: (TASK_RUN_STATUS_SET.has(row.status as AiRunStatus)
+      ? row.status
+      : 'failed') as AiRunStatus,
+    summary
+  }
+  if (row.stop_reason && TASK_STOP_REASON_SET.has(row.stop_reason as AiStopReason)) {
+    detail.stopReason = row.stop_reason as AiStopReason
+  }
+  if (
+    row.verification_status &&
+    TASK_VERIFICATION_STATUS_SET.has(row.verification_status as AiTaskRecordVerificationStatus)
+  ) {
+    detail.verificationStatus = row.verification_status as AiTaskRecordVerificationStatus
+  }
+  if (corrupt) detail.summaryCorrupt = true
+  if (summary?.incomplete === true) detail.recordIncomplete = true
+  return detail
+}
+
+/** Returns the host that owns a conversation, or null when it does not exist. */
+export function conversationOwner(conversationId: unknown): string | null {
+  if (typeof conversationId !== 'string' || !conversationId.trim()) return null
+  const row = getHistoryDb()
+    .prepare('SELECT session_id FROM ai_conversations WHERE id = ?')
+    .get(conversationId.trim()) as { session_id?: string } | undefined
+  return row?.session_id ?? null
 }

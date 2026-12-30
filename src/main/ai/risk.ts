@@ -1273,6 +1273,7 @@ export function assessToolRisk(input: ToolRiskInput): RiskAssessment {
     case 'list_port_forwards':
     case 'update_plan':
     case 'ask_user':
+    case 'verify_check':
       return {
         risk: 'low',
         reason:
@@ -1280,7 +1281,9 @@ export function assessToolRisk(input: ToolRiskInput): RiskAssessment {
             ? '只读服务器监控快照'
             : name === 'list_port_forwards'
               ? '只读端口转发查询'
-              : '只读或交互类工具'
+              : name === 'verify_check'
+                ? '用户确认的只读验收检查'
+                : '只读或交互类工具'
       }
     case 'read_file': {
       const raw = typeof args.path === 'string' ? args.path : ''

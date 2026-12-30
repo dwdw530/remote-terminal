@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Agent 任务记录 · Remote Terminal</title>
+<style>
+:root {
+  color-scheme:dark; --bg:#090c10; --panel:#10161e; --rail:#0d1219; --fill:#161e29;
+  --line:#273345; --edge:#40516a; --text:#e2e8f0; --dim:#9eafc5; --accent:#55c7fa;
+  --on:#06131f; --soft:#132e42; --ok:#67dfa0; --warn:#fbd075; --bad:#ff9c9c;
+  --warm:#261f17; --cold:#10241f; --rose:#281a21; --shadow:0 20px 70px #0005;
+  --mono:'Cascadia Mono','JetBrains Mono',Consolas,monospace;
+}
+:root.light {
+  color-scheme:light; --bg:#edf2f8; --panel:#fff; --rail:#f7f9fc; --fill:#edf2f8;
+  --line:#d7e0ea; --edge:#b0c0d1; --text:#1b2a3d; --dim:#4b6078; --accent:#006aa3;
+  --on:#fff; --soft:#e1f1fb; --ok:#17663d; --warn:#804b00; --bad:#a12a31;
+  --warm:#fff6e1; --cold:#edf8f0; --rose:#fff0ef; --shadow:0 16px 56px #192e4815;
+}
+* { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:var(--edge) transparent }
+[hidden] { display:none!important }
+body { margin:0; height:100vh; height:100dvh; display:flex; flex-direction:column; color:var(--text); background:var(--bg); font:14px/1.55 'Segoe UI Variable Text','Segoe UI','Microsoft YaHei UI',sans-serif }
+button,select,input { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--edge); border-radius:6px; min-width:0; min-height:34px; padding:5px 10px }
+button,select,summary { cursor:pointer }
+button { display:inline-flex; align-items:center; justify-content:center; gap:6px; font-weight:550; transition:background-color .15s,color .15s,border-color .15s }
+button:hover,select:hover,summary:hover { color:var(--accent); border-color:var(--accent) }
+button:active { background:var(--soft) }
+button:disabled { color:var(--dim); cursor:default; border-color:var(--line) }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+svg { width:17px; height:17px; stroke-width:1.7; fill:none; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; flex:none }
+h1,h2,h3,p,pre { margin:0 }
+h1 { font-size:18px } h2 { font-size:20px; line-height:1.42; letter-spacing:.01em } h3 { font-size:15px }
+small,.meta { color:var(--dim); font-size:13px }
+time,code,.num { font:inherit; font-family:var(--mono); font-variant-numeric:tabular-nums }
+time { color:var(--dim); font-size:12px }
+.row { display:flex; align-items:center; gap:8px; min-width:0 }
+.wrap { flex-wrap:wrap }
+.grow { flex:1; min-width:0 }
+.push { margin-left:auto }
+.ghost { border-color:transparent; background:none }
+.ghost:hover,.ghost[aria-pressed=true] { background:var(--fill); color:var(--accent); border-color:transparent }
+.primary { background:var(--accent); color:var(--on); border-color:transparent; padding-inline:14px }
+.primary:hover { color:var(--on); border-color:transparent; filter:brightness(1.08) }
+.ok { color:var(--ok) } .warn { color:var(--warn) } .bad { color:var(--bad) } .accent { color:var(--accent) } .dim { color:var(--dim) }
+.sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+#demo { padding:12px clamp(14px,3vw,48px); gap:14px; border-bottom:1px solid var(--line); background:var(--rail); flex-wrap:wrap }
+.logo { background:var(--accent); color:var(--on); height:28px; width:28px; display:grid; place-items:center; border-radius:7px }
+.logo svg { width:20px; height:20px; stroke-width:2.2 }
+.brand { font-size:16px; font-weight:650; letter-spacing:-.02em }
+.tag { font-size:12px; background:var(--fill); color:var(--dim); border:1px solid var(--line); padding:2px 7px; border-radius:5px }
+.controls { gap:4px; font-size:13px }
+#scene { max-width:205px; margin:0 5px }
+#sceneLabel { margin-right:3px }
+#stage { flex:1; display:grid; min-height:0; padding:clamp(10px,3.5vh,48px) 3vw; align-items:center; grid-template-rows:minmax(0,1fr) auto; gap:14px }
+#frame { width:min(1136px,100%); height:min(820px,100%); margin:auto; border:1px solid var(--line); border-radius:12px; background:var(--panel); box-shadow:var(--shadow); overflow:hidden; display:flex; flex-direction:column; min-height:0; min-width:0 }
+#hint { text-align:center; font-size:13px; color:var(--dim) }
+.head { padding:12px 18px; gap:14px; border-bottom:1px solid var(--line) }
+.host { color:var(--dim); font-size:13px; gap:6px; white-space:nowrap }
+nav { gap:2px!important; padding:3px; border-radius:8px; background:var(--bg) }
+nav button { font-size:13px; border:0; background:transparent; color:var(--dim); min-height:30px; padding:4px 13px }
+nav button[aria-pressed=true] { background:var(--soft); color:var(--accent) }
+.notice { padding:9px 20px; font-size:13px; background:var(--warm); color:var(--warn); gap:12px; border-bottom:1px solid var(--line) }
+.notice.info { background:var(--soft); color:var(--accent) }
+.notice button { color:inherit; font-size:13px; border:1px solid currentColor; background:transparent; min-height:30px; padding:4px 10px }
+.notice button:hover { background:var(--panel) }
+.notice .num { white-space:nowrap }
+.split { display:grid; grid-template-columns:clamp(315px,31%,362px) minmax(0,1fr); min-height:0; flex:1 }
+#rail,#detail,.agent { display:flex; flex-direction:column; min-height:0; min-width:0 }
+#rail { border-right:1px solid var(--line); background:var(--rail) }
+.filters { padding:16px 16px 12px; border-bottom:1px solid var(--line) }
+.search { position:relative; color:var(--dim); margin-bottom:10px }
+.search svg { position:absolute; left:10px; pointer-events:none }
+.search input { width:100%; padding:6px 8px 6px 35px; font-size:14px; color:var(--text) }
+input::placeholder { color:var(--dim) }
+.filters select { flex:1; font-size:13px; padding:4px 6px }
+.scroll { overflow:auto; min-height:0; overscroll-behavior:contain; flex:1 }
+.list { padding:0 9px 14px }
+.day { font-weight:550; font-size:12px; padding:14px 10px 6px; color:var(--dim) }
+.item { display:block; width:100%; text-align:left; border:1px solid transparent; background:none; padding:12px 10px; margin:2px 0; border-radius:7px; font-weight:400 }
+.item:hover { background:var(--fill); border-color:transparent; color:inherit }
+.item[aria-current=true] { background:var(--soft); box-shadow:inset 3px 0 var(--accent) }
+.item .title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.item .meta { gap:7px; margin-top:6px; font-size:12px }
+.item .meta svg { width:14px; height:14px }
+.empty { padding:36px 12px; text-align:center; color:var(--dim) }
+.empty button { margin-top:12px }
+#detail { overflow-wrap:anywhere }
+.content { padding:22px clamp(18px,2.4vw,32px) 24px }
+.metrics { margin:9px 0 20px; font-size:13px; color:var(--dim); gap:6px 17px }
+.metrics span { gap:5px } .metrics svg { width:15px; height:15px }
+.outcome { border:1px solid var(--line); border-radius:8px; padding:14px 16px; background:var(--fill) }
+.outcome.bad { background:var(--rose) } .outcome.ok { background:var(--cold) } .outcome.warn { background:var(--warm) }
+.outcome p { margin-top:5px; color:var(--text); font-size:14px }
+.group { margin:22px 0 10px }
+.group small { margin-left:auto }
+.check { border-bottom:1px solid var(--line); font-size:14px }
+.check summary { display:flex; gap:9px; list-style:none; align-items:center; padding:9px 3px; flex-wrap:wrap }
+summary::-webkit-details-marker { display:none }
+summary .chev { display:inline-flex; color:var(--dim); transition:transform .16s }
+details[open] .chev { transform:rotate(90deg) }
+.check p,.check .evidence { margin:0 5px 12px 27px; font-size:13px; color:var(--dim) }
+.evidence { display:flex; gap:8px; flex-wrap:wrap }
+.evidence span { padding:5px 8px; border:1px solid var(--line); border-radius:5px; background:var(--rail) }
+.track { list-style:none; margin:0; padding:0 }
+.track li { display:flex; align-items:baseline; gap:12px; position:relative; padding:6px 0; font-size:13px }
+.track li span { color:var(--dim) }
+.track li:before { content:''; position:absolute; left:5px; top:19px; bottom:-15px; width:1px; background:var(--edge) }
+.track li:last-child:before { display:none }
+.track i { margin:0 1px; width:9px; height:9px; border:2px solid currentColor; border-radius:50%; flex:none; background:var(--panel); z-index:1 }
+.foot { padding:12px 20px; background:var(--rail); border-top:1px solid var(--line); flex-wrap:wrap }
+.chat { margin-top:23px; padding:15px; border-radius:8px; background:var(--fill) }
+.chat p { margin-top:6px }
+.chat.target { border-left:3px solid var(--accent); background:var(--soft) }
+.back { margin:0 0 12px -6px }
+#frame.work { flex-direction:row }
+.terminal { background:#0b0e14; color:#d6e4f3; flex:1; display:flex; flex-direction:column; overflow:hidden; min-width:0; --dim:#9eafc5; --ok:#67dfa0; --accent:#55c7fa; --warn:#fbd075; --bad:#ff9c9c }
+.termbar { padding:12px 16px; border-bottom:1px solid #253043; background:#101620; font-size:13px }
+.termbar:last-child { padding:6px 16px; border-top:1px solid #253043; border-bottom:0; font-size:12px }
+.log { padding:24px; font:14px/1.86 var(--mono); overflow-wrap:anywhere }
+.log p { margin-bottom:16px }
+.log time { font-size:13px }
+.agent { width:400px; max-width:100%; border-left:1px solid var(--line); overflow-wrap:anywhere }
+.agent.thin { width:300px }
+.agent .head { padding:12px 14px; gap:6px; flex-wrap:wrap }
+.agent .head small { display:block; font-size:12px }
+.agent .head button { font-size:13px; padding:4px 8px }
+.agent .content { padding:16px }
+.agent .chat { margin:0 0 16px }
+.agent .outcome { margin:16px 0 }
+.agent .foot { padding:10px 14px }
+.agent summary { padding:4px 0; color:var(--dim); font-size:13px }
+.agent details p { color:var(--dim); margin:6px 0; font-size:13px }
+.status { background:var(--soft); border-bottom:1px solid var(--line); padding:10px 15px; font-size:13px }
+.status button { padding:0; min-height:28px; text-align:left; color:var(--accent); background:transparent; border:0 }
+.status .num { font-size:13px }
+#progress[aria-expanded=true] svg { transform:rotate(90deg) }
+#stats { margin-top:6px; font-size:12px }
+.urgent { background:var(--warm) }
+.urgent button { color:var(--warn) }
+.decision { padding:14px; border:1px solid var(--edge); border-radius:8px; margin-top:15px }
+.decision p { margin-top:8px; font-size:13px }
+.diff { background:var(--rail); padding:9px; border-radius:5px; line-height:1.7; font:13px/1.7 var(--mono); margin:10px 0; white-space:pre-wrap; overflow-wrap:anywhere }
+.actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px }
+.actions button { font-size:13px }
+#frame.compact #rail,#frame.compact #detail { grid-column:1; border:0 }
+#frame.compact .split { grid-template-columns:minmax(0,1fr) }
+#frame.compact:not(.reading) #detail,#frame.compact.reading #rail { display:none }
+#frame.compact .terminal { display:none }
+#frame.compact .agent { width:min(100%,400px); margin-inline:auto; border-inline:1px solid var(--line) }
+#frame.compact .agent.thin { max-width:min(100%,300px); margin:auto; height:100%; border-inline:1px solid var(--line) }
+@media (max-width:860px) {
+  #stage { padding:10px; gap:6px } #demo { padding:9px 14px; gap:7px }
+  .head { gap:9px; padding:9px 12px; flex-wrap:wrap } .notice { padding:9px 12px; flex-wrap:wrap; gap:6px 10px }
+  .foot { padding:10px 12px } .content { padding:16px } .metrics { margin:7px 0 14px; gap:6px 12px }
+  .notice .full { display:none }
+}
+@media (max-width:650px) {
+  #stage { padding:0 } #frame { border:0; border-radius:0; height:100% } #demo { padding:6px 10px }
+  #hint,.brand,.logo,#sceneLabel,.head>.host span,.foot>.optional { display:none }
+  #demo .controls { margin:0; flex:1; justify-content:flex-end } #scene { width:100%; margin:0; padding:4px }
+  .controls button { padding:4px 7px; flex:none }
+  .filters { padding:12px } h1 { font-size:16px } h2 { font-size:18px }
+  .head>.host { margin-right:auto } nav { order:3; width:100% } nav button { flex:1 }
+  .track li { gap:8px } .notice button { padding:4px 6px }
+  .check .evidence { margin-left:0 } .notice .num { margin-left:0 }
+  .head .exit { margin-left:auto } .agent .head { padding:8px 12px }
+}
+@media (max-height:660px) {
+  #stage { padding-block:0 } #hint { display:none } #frame { height:100%; border-radius:0 }
+  #demo { padding-block:5px } .head,.foot,.notice { padding-block:6px }
+}
+@media (max-height:465px) { #stage { min-height:460px } }
+@media (pointer:coarse) { button,select,input,nav button,.notice button,.status button,summary { min-height:44px } }
+@media (prefers-reduced-motion:reduce) { * { transition:none!important } }
+</style>
+</head>
+<body>
+<header id="demo" class="row"></header>
+<main id="stage"><section id="frame"></section><p id="hint"></p></main>
+<div id="announcement" class="sr" role="status"></div>
+<script>
+'use strict'
+
+const $ = id => document.getElementById(id)
+const frame = $('frame')
+const icons = {
+  term:'M4 5l7 7-7 7M13 19h7', moon:'M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z',
+  sun:'M16 12a4 4 0 1 0-8 0 4 4 0 0 0 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
+  reset:'M3 4v6h6M4 9a8.5 8.5 0 1 1 1 9', history:'M3 4v6h6M4 9a8.5 8.5 0 1 1 1 9M12 7v6l3 1.5',
+  arrow:'M4 12h16m-6-6 6 6-6 6', back:'M20 12H4m6-6-6 6 6 6', right:'m9 6 6 6-6 6', close:'M5 5l14 14M5 19 19 5',
+  check:'M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0M7 12l3.4 3.5L17 9', fail:'M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0M12 6.5v7m0 3v.2',
+  host:'M3 4h18v6H3zm0 10h18v6H3zM6 7h2m-2 10h2', time:'M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0M12 6v6l4 2',
+  search:'M18 10a7.5 7.5 0 1 0-15 0 7.5 7.5 0 0 0 15 0ZM16 16l5 5', round:'M4 11V9a4 4 0 0 1 4-4h12l-3-3m3 3-3 3m3 5v2a4 4 0 0 1-4 4H4l3 3m-3-3 3-3',
+  note:'M3 4h18v13H9l-6 4zM7 9h10M7 13h6', panel:'M3 4h18v16H3zM14 4v16', none:'M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0M8 12h8',
+  clip:'M20 12l-7.5 7.5a6 6 0 1 1-8.5-8.4l8.4-8.2a4 4 0 0 1 5.6 5.7l-8.3 8.1a2 2 0 1 1-2.8-2.8L14 7'
+}
+const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name]}"/></svg>`
+const pad = v => String(v).padStart(2,'0')
+const clock = sec => `${pad(Math.floor(sec/60))}:${pad(sec%60)}`
+const esc = str => str.replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const tr = (zh,en) => english ? en : zh
+const button = (id,label,body) => `<button class="ghost" id="${id}" aria-label="${label}" title="${label}">${body}</button>`
+const options = (obj,selected) => Object.entries(obj).map(([id,name])=>`<option value="${id}" ${selected===id?'selected':''}>${name}</option>`).join('')
+let english=false, light=false, thin=false, compact=false, view='history', tab='task', reading=false
+let origin=null, chosen='report', state, views, timer, ticking=false
+const nav = () => ({q:'',run:'',check:'',scroll:0,detail:0})
+const current = () => views[tab]
+const scenes = () => ({approve:tr('等待审批','Approval'), ask:tr('等待回答','Question'), timeout:tr('等待超时','Wait timeout'),
+  disconnect:tr('连接中断','Disconnected'), limit:tr('轮次用尽','Round limit'), private:tr('关闭历史','History off')})
+const outcomes = () => ({done:tr('已结束','Ended'),cut:tr('连接中断','Disconnected'),limit:tr('轮次用尽','Round limit'),
+  timeout:tr('时间用尽','Timed out'),stop:tr('用户停止','Stopped'),restart:tr('应用中断','Interrupted')})
+const checks = () => ({pass:tr('验收通过','Passed'),fail:tr('验收失败','Failed'),unknown:tr('未验证','Unverified'),none:tr('未配置验收','No checks')})
+const colors = {pass:'ok',fail:'bad',unknown:'warn',none:'dim'}
+const marks = {pass:'check',fail:'fail',unknown:'time',none:'none'}
+const step = () => ({ask:tr('等待回答','Waiting for you'),approve:tr('等待审批','Approval needed'),write:tr('正在保存文件','Saving file'),
+  check1:tr('正在验收 1/2','Checking 1/2'),check2:tr('正在验收 2/2','Checking 2/2'),answer:tr('等待模型回答','Waiting for model'),
+  stop:tr('正在停止','Stopping')})[state.phase] || outcomes()[state.end]
+const waiting = () => ['approve','ask'].includes(state.phase)
+const remaining = () => Math.max(0,Math.ceil((state.deadline-performance.now())/1000))
+const amount = t => tr(`${t} 轮` ,`${t} rounds`)
+const day = n => [tr('今天','Today'),tr('昨天','Yesterday'),tr('近 7 天','Last 7 days')][n]
+const liveTitle = () => tr('把预览图宽度改为 320','Set preview width to 320')
+const copy = () => ({
+  saved:tr('文件已保存','File saved'), approved:tr('用户批准','Approved by user'), read:tr('读取完成','Read completed'),
+  lost:tr('连接中断，远端操作结果未知。请先核对现场。','Connection lost. Check the remote state before trying again.'),
+  mismatch:tr('退出码符合预期，输出未匹配约定内容。','Exit code matched, but the required text was missing.'),
+  width:tr('预览图尺寸','Preview dimensions'), format:tr('配置文件格式','Config format'),
+  partial:tr('文件已保存，预览图尺寸未通过检查。请核对生效的配置。','File saved. Preview dimensions failed the check. Confirm which configuration is active.'),
+  ask:tr('请确认需要更新的预览图宽度。','Which width should the preview use?')
+})
+function fixtures(){
+  const c=copy()
+  return [
+    {id:'report',title:tr('将周报生成时间改为早上 8 点','Schedule the weekly report for 8 AM'),time:'10:26',day:0,end:'done',result:'fail',duration:'01:42',rounds:5,attachments:2,
+      msg:tr('把周报改到每周一早上 8 点生成，确认配置格式和生效时间。','Generate the weekly report on Mondays at 8 AM. Check the format and the active schedule.'),
+      note:tr('配置文件已保存，但生效时间检查未通过。请核对当前排期。','The file was saved, but the active schedule failed its check. Verify the schedule.'),
+      checks:[[c.format,'pass',0,0],[tr('周报生效时间','Active schedule'),'fail',0,0,c.mismatch]],
+      events:[[2,'read_file',c.read],[34,'write_file',tr('中风险 · 用户批准','Medium risk · Approved by user')],[36,'write_file',c.saved],[38,tr('自动验收','Automatic checks'),tr('完成 2 项检查','Two checks complete')]]},
+    {id:'size',title:tr('核对预览目录的剩余空间','Check preview storage'),time:'09:42',day:0,end:'done',result:'pass',duration:'00:28',rounds:2,attachments:1,
+      msg:tr('检查预览目录还有没有足够空间，按我确认的条件验收。','Check the preview directory against the storage requirement.'),
+      note:tr('结束时，磁盘空间符合约定条件。','Available space met the agreed requirement at the time.'),
+      checks:[[tr('可用空间','Free space'),'pass',0,0,tr('输出已匹配约定内容。','Required text matched.')]],events:[[3,'get_monitor_snapshot',c.read],[19,'verify_check',checks().pass]]},
+    {id:'connection',title:tr('核对导出队列状态','Check the export queue'),time:'09:16',day:0,end:'cut',result:'unknown',duration:'00:43',rounds:3,attachments:0,
+      msg:tr('确认导出队列的最近一次任务有没有结束。','Check the most recent job in the export queue.'),note:c.lost,
+      checks:[[tr('任务状态','Job status'),'unknown',0,null,tr('连接断开，未取得结果。','No result after disconnection.')]],events:[[1,'read_file',c.read],[43,'verify_check',outcomes().cut]]},
+    {id:'review',title:tr('分析预览生成耗时','Review preview latency'),time:'17:38',day:1,end:'done',result:'none',duration:'00:15',rounds:1,attachments:1,
+      msg:tr('只分析我附加的监控快照，说明预览生成耗时可能增加的原因。','Review only the attached snapshot and explain the slowdown.'),
+      note:tr('只分析模式，未配置验收项。','Analysis only. No checks were configured.'),checks:[],events:[]},
+    {id:'restart',title:tr('查看周报队列','Review weekly jobs'),time:'14:02',day:1,end:'restart',result:'unknown',duration:'—',rounds:2,attachments:0,
+      msg:tr('查看周报队列，确认最近一次任务状态。','Review the weekly queue and check the latest job.'),
+      note:tr('应用中断，记录不完整。结束时间未知。','The app stopped. The record is incomplete and the end time is unknown.'),checks:[],events:[[2,'read_file',c.read]]},
+    {id:'earlier',title:tr('检查静态资源目录','Check asset directory'),time:'16:20',day:2,end:'done',result:'pass',duration:'00:19',rounds:2,attachments:0,
+      msg:tr('确认静态资源目录是否可读。','Check whether the assets directory is readable.'),note:tr('当时目录可读，仅检查了退出码。','The directory was readable at the time. Exit code only.'),
+      checks:[[tr('目录可读','Readable directory'),'pass',0,0]],events:[[1,'list_dir',c.read],[14,'verify_check',checks().pass]]}
+  ]
+}
+
+function live(){
+  const c=copy(), s=state, verdict= s.fail ? 'fail' : 'unknown'
+  const why = s.rejected ? tr('这次调用已拒绝，没有写入。模型已结束回答。','This call was declined. No write took place. The model finished its reply.') :
+    s.end==='cut' ? c.lost : s.end==='timeout' ? tr('超过 5 分钟，待处理请求已失效。','The five-minute limit expired. Pending requests are invalid.') :
+    s.end==='limit' ? tr('已用完 12 轮请求，未得到有效的验收结果。','All 12 model rounds were used. Checks were inconclusive.') :
+    s.fail ? c.partial : s.written ? tr('文件已保存，验收未完成。请先核对现场。','File saved. Checks did not finish. Verify the remote state.') :
+    s.approved ? tr('已停止等待，写入结果未知。请先核对现场。','Stopped waiting. Write outcome unknown. Check the remote state.') :
+    tr('任务已停止，没有写入。','The task stopped without writing.')
+  const events=[[3,'read_file',c.read]]
+  if (s.rejected) events.push([s.action,'write_file',tr('用户拒绝','Declined by user')])
+  if (s.approved) events.push([s.action,'write_file',tr('中风险 · 用户批准','Medium risk · Approved by user')])
+  if (s.written) events.push([s.saveAt,'write_file',c.saved])
+  if (s.approved && !s.written && s.end) events.push([s.elapsed,'write_file',tr('结果未知','Outcome unknown')])
+  if (s.checked) events.push([s.checkAt,tr('自动验收','Automatic check'),tr('检查 1 通过','Check 1 passed')])
+  if (s.fail) events.push([s.elapsed,tr('自动验收','Automatic check'),tr('检查 2 失败','Check 2 failed')])
+  return {id:'live',title:liveTitle(),time:'11:12',day:0,end:s.end,result:verdict,duration:clock(s.elapsed??(300-remaining())),rounds:s.rounds,attachments:1,
+    msg:tr('把预览图宽度从 240 调到 320。检查配置格式和预览图尺寸。','Change the preview width from 240 to 320. Check the format and the preview dimensions.'),
+    note:why,events,checks:[[c.format,s.checked?'pass':'unknown',0,s.checked?0:null],[c.width,verdict,0,s.fail?0:null,s.fail?c.mismatch:null]]}
+}
+function records(){const a=fixtures();if(state.end && !state.private) a.unshift(live());return a}
+function announce(text){ $('announcement').textContent=text }
+function focus(id){ $(id)?.focus({preventScroll:true}) }
+function seen(){return records().find(x=>x.id===chosen)}
+function reset(mode='approve',first=false){
+  clearTimeout(timer)
+  origin=null; chosen='report'; tab='task'; views={task:nav(),chat:nav()}; reading=false
+  state={mode,phase:mode==='ask'?'ask':'approve',rounds:4,deadline:performance.now()+(mode==='timeout'?5000:165000),private:mode==='private'}
+  if(mode==='disconnect') Object.assign(state,{phase:'end',end:'cut',approved:true,action:135,elapsed:137})
+  if(mode==='limit') Object.assign(state,{phase:'end',end:'limit',rounds:12,elapsed:256})
+  view=first?'history':'work'
+  render();announce(step())
+}
+function finish(end){
+  clearTimeout(timer)
+  Object.assign(state,{end,phase:'end',elapsed:300-remaining()})
+  announce(step()+' · '+checks()[live().result]);refreshLive()
+}
+function refreshLive(){
+  if(view==='work') {
+    const body=$('liveBody'), nearEnd=body.scrollHeight-body.clientHeight-body.scrollTop<32
+    const top=body.scrollTop, expanded=$('progress')?.getAttribute('aria-expanded')==='true'
+    work()
+    if(expanded) $('progress')?.click()
+    $('liveBody').scrollTop=nearEnd && !state.end ? $('liveBody').scrollHeight : top
+    if(state.end && nearEnd) document.querySelector('#liveBody .outcome')?.scrollIntoView({block:'nearest'})
+    return
+  }
+  $('strip').innerHTML=banner()
+  if(state.end){
+    const at=$('list').scrollTop, before=chosen, target=document.activeElement?.id
+    list(false)
+    if(chosen!==before) detail()
+    $('list').scrollTop=at
+    if(target?.startsWith('row-')) focus(target)
+  }
+}
+function delay(ms,fn){
+  clearTimeout(timer)
+  timer=setTimeout(()=>{if(!state.end && !expire()) fn()},ms)
+}
+function expire(){
+  if(!state.end && !remaining() && state.phase!=='stop') finish('timeout')
+  return Boolean(state.end)
+}
+function change(phase){state.phase=phase;announce(step());refreshLive()}
+function act(action){
+  if(expire() || view!=='work') return
+  if(action==='stop' && state.phase!=='stop'){
+    change('stop');delay(450,()=>finish('stop'));return
+  }
+  if(action==='reply' && state.phase==='ask'){
+    state.rounds++;change('approve');focusRequest();return
+  }
+  if(state.phase!=='approve') return
+  state.action=300-remaining()
+  if(action==='decline'){
+    state.rejected=true;state.rounds++;change('answer');delay(1400,()=>finish('done'));return
+  }
+  if(action!=='allow') return
+  state.approved=true;change('write')
+  delay(1100,()=>{
+    state.written=true;state.saveAt=300-remaining();change('check1')
+    delay(1250,()=>{
+      state.checked=true;state.checkAt=300-remaining();change('check2')
+      delay(1400,()=>{state.rounds++;state.fail=true;finish('done')})
+    })
+  })
+}
+function controls(){
+  document.documentElement.lang=english?'en':'zh-CN'
+  document.documentElement.classList.toggle('light',light)
+  document.title=tr('Agent 任务记录','Agent task records')+' · Remote Terminal'
+  $('demo').innerHTML=`<span class="row"><span class="logo">${icon('term')}</span><span class="brand">Remote Terminal</span><span class="tag">${tr('离线原型','Prototype')}</span></span>
+    <div class="row controls push"><label class="meta" id="sceneLabel" for="scene">${tr('模拟场景','Scenario')}</label>
+    <select id="scene" aria-label="${tr('模拟场景','Scenario')}">${options(scenes(),state.mode)}</select>
+    ${button('reset',tr('重置演示','Reset demo'),icon('reset'))}
+    ${button('lang',tr('切换为英文','Switch to Chinese'),tr('EN','中'))}
+    ${button('theme',light?tr('切为深色','Dark theme'):tr('切为浅色','Light theme'),icon(light?'moon':'sun'))}</div>`
+  $('hint').textContent=tr('虚构数据 · 审批和写入均为模拟，未连接主机或模型 · 切换场景可重新演示','Fictional data. No model, host connection or file changes. Change scenarios to restart.')
+}
+function banner(){
+  const busy=!state.end, wait=waiting()
+  if(!busy && !state.private) return ''
+  return `<div class="row notice ${wait?'':'info'}">${icon(wait?'time':'note')}<strong>${busy?step():tr('历史保存已关闭','History off')}</strong>
+  <span class="full">${busy?liveTitle():tr('本次结果仅在当前聊天可见，工具审计单独保留。','Current results stay in this chat. Audit records are separate.')}</span>
+  ${busy?`<span class="num push">${tr('剩余','Left')} <b data-time>${clock(remaining())}</b></span>`:''}
+  <button id="return" ${busy?'':'class="push"'}>${tr('返回当前任务','Current task')}${icon('arrow')}</button></div>`
+}
+function renderHistory(){
+  frame.className=(compact?'compact ':'')+(reading?'reading':'')
+  const r=current(), task=tab==='task'
+  const title=task?tr('搜索任务提问','Search prompts'):tr('搜索对话','Search conversations')
+  frame.innerHTML=`<div class="row head"><h1 class="row">${icon('history')}${tr('历史','History')}</h1>
+    <span class="row host">${icon('host')}preview-01<span> · ${tr('预览节点','Preview node')}</span></span>
+    <nav class="row push" aria-label="${tr('历史分类','History views')}">
+    <button id="chatTab" aria-pressed="${!task}">${tr('对话','Chats')}</button>
+    <button id="taskTab" aria-pressed="${task}">${tr('任务记录','Task records')}</button></nav>
+    <span class="exit">${button('close',tr('退出历史，回到当前任务','Close history'),icon('close'))}</span></div>
+    <div id="strip">${banner()}</div><div class="split">
+    <aside id="rail"><div class="filters"><div class="row search">${icon('search')}
+    <input id="search" type="search" autocomplete="off" maxlength="128" value="${esc(r.q)}" aria-label="${title}" placeholder="${title}"></div>
+    ${task?`<div class="row"><select aria-label="${tr('运行结局','Run status')}" id="runFilter">${options({'':tr('全部运行','All runs'),...outcomes()},r.run)}</select>
+    <select aria-label="${tr('验收结论','Check status')}" id="checkFilter">${options({'':tr('全部验收','All checks'),...checks()},r.check)}</select></div>`:''}</div>
+    <div id="list" class="scroll list"></div></aside><article id="detail"></article></div>`
+  list();$('list').scrollTop=r.scroll
+  if($('body')) $('body').scrollTop=r.detail
+}
+
+function list(redraw=true){
+  const r=current(),q=r.q.trim().toLowerCase(),task=tab==='task'
+  let prev=-1
+  const rows=records().filter(x=>(task?[x.title,x.msg].join(' '):[x.msg,x.title,x.note].join(' ')).toLowerCase().includes(q)
+    && (!r.run || x.end===r.run) && (!r.check || x.result===r.check))
+  if(!rows.some(x=>x.id===chosen)) chosen=rows[0]?.id || ''
+  $('list').innerHTML=rows.map(x=>{
+    const heading=prev===x.day?'':`<div class="day">${day(x.day)}</div>`;prev=x.day
+    return `${heading}<button class="item" data-id="${x.id}" id="row-${x.id}" aria-current="${chosen===x.id}">
+      <span class="row"><span class="title grow" title="${x.msg}">${x.title}</span><time>${x.time}</time></span>
+      ${task?`<span class="row meta wrap">${outcomes()[x.end]} <span aria-hidden="true">·</span> <span class="row ${colors[x.result]}">${icon(marks[x.result])}${checks()[x.result]}</span></span>`:
+        `<span class="meta row"><span class="title">${x.msg}</span></span>`}</button>`
+  }).join('') || `<div class="empty"><p>${tr('没有匹配的记录','No matching records')}</p><button id="clear">${tr('清除筛选','Clear filters')}</button></div>`
+  if(redraw) detail()
+}
+function summary(x){
+  const style=colors[x.result]
+  return `<div class="outcome ${style}"><div class="row wrap">${icon(marks[x.result])}<strong>${checks()[x.result]}</strong>
+    ${x.checks.length?`<strong class="push">${x.checks.filter(c=>c[1]==='pass').length}/${x.checks.length} ${tr('通过','passed')}</strong>`:''}</div>
+    <p>${x.note}</p></div>`
+}
+function proof(x){
+  return x.checks.length ? `<div class="row group"><h3>${tr('验收依据','Check evidence')}</h3><small>${tr('任务结束时','At finish')}</small></div>`+
+    x.checks.map(([label,result,expected,actual,reason],i)=>`<details class="check" ${result==='pass'?'':'open'}>
+    <summary><span class="chev">${icon('right')}</span><span class="grow">${i+1}. ${label}</span>
+    <span class="row ${colors[result]}">${icon(marks[result])}${({pass:tr('通过','Passed'),fail:tr('失败','Failed'),unknown:tr('未验证','Unverified')})[result]}</span></summary>
+    <div class="evidence"><span>${tr('预期退出码','Expected exit')} <code>${expected}</code></span><span>${tr('实际退出码','Actual exit')} <code>${actual??'—'}</code></span>
+    <span>${reason || (actual==null ? tr('无有效结果','No valid result'):tr('仅验证退出码','Exit code only'))}</span></div></details>`).join('') : ''
+}
+function track(x){
+  return `<div class="row group"><h3>${tr('执行过程','Activity')}</h3><small>${tr('相对开始时间','Elapsed time')}</small></div>
+    <ol class="track"><li><i class="accent"></i><time>00:00</time><div>${tr('开始任务','Task started')}</div></li>
+    ${x.events.map(([at,name,result])=>`<li><i class="dim"></i><time>${clock(at)}</time><div><code>${name}</code>　<span>${result}</span></div></li>`).join('')}
+    <li><i class="${x.end==='done'?'accent':'warn'}"></i><time>${x.duration}</time><div>${outcomes()[x.end]}　<span>${checks()[x.result]}</span></div></li></ol>`
+}
+function detail(){
+  const x=seen(), task=tab==='task'
+  if(!x){$('detail').innerHTML=`<p class="empty">${tr('调整左侧筛选条件后再试。','Try changing the filters on the left.')}</p>`;return}
+  const link=task?`<button class="primary" id="locate">${icon('note')}${tr('定位原提问','Show original prompt')}</button>`:
+    `<button id="backTask">${icon('back')}${origin?tr('返回任务记录','Back to record'):tr('查看任务记录','View record')}</button>`
+  const metrics=`<div class="row wrap metrics"><span class="row">${day(x.day)} ${x.time}</span><span class="row">${outcomes()[x.end]}</span>
+    <span class="row">${icon('time')}<code>${x.duration}</code></span><span class="row">${icon('round')}${amount(x.rounds)}</span>
+    <span class="row">${icon('clip')}${tr(`${x.attachments} 份附件`,`${x.attachments} attachment${x.attachments===1?'':'s'}`)}</span></div>`
+  const chat=`<div class="chat target"><small>${tr('你','You')} · ${x.time}</small><p>${x.msg}</p></div>`+
+    (x.end==='done'?`<div class="chat"><small>Agent</small><p>${x.note}</p></div>`:`<div class="chat"><small>${tr('运行状态','Run status')}</small><p>${outcomes()[x.end]}</p></div>`)
+  $('detail').innerHTML=`<div id="body" class="scroll content">
+    ${compact?`<button class="ghost back" id="back">${icon('back')}${tr('返回列表','Back to list')}</button>`:''}
+    <h2 tabindex="-1" id="heading">${x.title}</h2>
+    ${task?metrics+summary(x)+proof(x)+track(x):chat}</div>
+    <div class="row foot"><small class="optional">${task?tr('只读记录 · 未重新执行','Read only · No actions replayed'):tr('仅预览，保留当前任务和草稿','Preview only · Active task and draft preserved')}</small>
+    <span class="push">${link}</span></div>`
+}
+function remember(){
+  if(view!=='history') return
+  if(!compact || !reading) current().scroll=$('list').scrollTop
+  if($('body') && (!compact || reading)) current().detail=$('body').scrollTop
+  current().selected=chosen
+}
+function showHistory(which,id){
+  remember();view='history';tab=which;origin=null
+  if(id){views[tab]=nav();chosen=id}else chosen=current().selected || 'report'
+  reading=Boolean(id)
+  renderHistory();focus(compact && reading?'heading':'search')
+}
+function locate(){
+  remember();origin={...current()};tab='chat';views.chatBefore={...views.chat};views.chat=nav()
+  reading=true;renderHistory();focus('heading')
+}
+function toTask(){
+  if(!origin){showHistory('task',chosen);focus('heading');return}
+  tab='task';views.task=origin;chosen=origin.selected;origin=null;views.chat=views.chatBefore
+  reading=true;renderHistory();focus('locate')
+}
+function toList(){
+  remember();reading=false;current().detail=0
+  renderHistory();focus('row-'+chosen)
+}
+function selectRow(id,keyboard=false){
+  remember();chosen=id;reading=true;current().detail=0
+  if(tab==='chat' && origin?.selected!==id) origin=null
+  frame.classList.add('reading')
+  $('list').querySelectorAll('.item').forEach(b=>b.setAttribute('aria-current',String(b.dataset.id===id)))
+  detail();if(compact || keyboard) focus('heading')
+}
+
+function work(){
+  const s=state, x=live(), c=copy(), wait=waiting(), over=Boolean(s.end)
+  frame.className=`work ${compact?'compact':''}`
+  const progress=over?'':`<div class="status ${wait || remaining()<=30?'urgent':''}"><div class="row wrap">
+    <button id="progress" aria-controls="stats" aria-expanded="false">${icon('right')}${step()}</button>
+    <span class="num push">${tr('轮次','Round')} ${s.rounds}/12</span><span class="num">${tr('剩余','Left')} <b data-time>${clock(remaining())}</b></span></div>
+    <div class="meta" id="stats" hidden>
+      ${tr('已用','Elapsed')} <code id="elapsed">${clock(300-remaining())}</code> · ${tr('总时限 05:00，等待计时。','05:00 limit, including waits.')}<br>
+      ${tr('工具调用','Tool calls')} · ${s.mode==='ask' && s.phase!=='ask'?3:2}　${tr('本轮未裁剪上下文','Context not trimmed')}
+    </div></div>`
+  const decision=s.phase==='ask'?`<div class="decision"><h3 id="approval" tabindex="-1">${c.ask}</h3><div class="actions"><button class="primary" id="reply">${tr('回复 320 像素','Reply 320 pixels')}</button></div></div>`:
+    s.phase==='approve'?`<div class="decision"><h3 class="row" id="approval" tabindex="-1">${icon('fail')}${tr('确认写入','Confirm file change')}</h3>
+      <p class="dim">preview-01 · <code>preview.ini</code> · ${tr('中风险','Medium risk')}</p>
+      <pre class="diff">[preview]\n<span class="bad">− width = 240</span>\n<span class="ok">+ width = 320</span></pre>
+      <p class="dim">${tr('写入后检查配置格式和预览图尺寸。','After saving, check the format and preview dimensions.')}</p>
+      <div class="actions"><button class="primary" id="allow">${tr('模拟批准一次','Simulate approval')}</button><button id="decline">${tr('拒绝','Decline')}</button></div></div>`:''
+  const action=s.end ? (s.private?`<small>${tr('仅本次可见 · 工具审计单独保留','Temporary result · Separate audit retained')}</small>`:
+    `<button class="primary push" id="record">${tr('查看任务记录','View task record')}${icon('arrow')}</button>`) :
+    `<small class="grow">${s.phase==='stop'?tr('等待收尾','Finishing'):tr('演示不会修改真实文件','Simulation only')}</small>
+      ${wait?`<button id="jump">${tr('去处理','Review')}</button>`:''}<button id="stop" ${s.phase==='stop'?'disabled':''}>${tr('停止','Stop')}</button>`
+  const chat=s.end?`<div class="row metrics"><strong>${step()}</strong><span>${amount(s.rounds)}</span><code>${x.duration}</code></div>`+summary(x)+proof(x):
+    wait?decision:`<div class="outcome"><strong>${step()}</strong><p>${s.rejected?tr('已拒绝本次写入，仍在等待模型回复。','Write declined. Waiting for the model to reply.'):s.written?c.saved:tr('等待调用结果','Awaiting result')}</p></div>`
+  const log=[['00:00','agent','session · preview-01'],...x.events]
+  frame.innerHTML=`<section class="terminal" aria-label="${tr('模拟终端','Simulated terminal')}">
+    <div class="row termbar">${icon('term')} preview-01 <span class="dim push">${tr('只读示例 · 模拟数据','Read-only simulation')}</span></div>
+    <div class="scroll log"><p><span class="ok">preview-01</span> <span class="accent">~/demo</span> $ <span class="dim">${tr('预览服务 · 日志样例','Preview service · Sample log')}</span></p>
+    <p><span class="dim">[preview.ini]</span><br>preview.width &nbsp; <span class="accent">${s.written?'320':s.approved && s.end?'?':'240'}</span><br>preview.height &nbsp;auto</p>
+    <p class="dim">${tr('本次活动','Activity')} ───────────────────</p>
+    ${log.map(([at,name,result])=>`<div><time>${typeof at==='number'?clock(at):at}</time>　<span class="accent">${name}</span>　${result}</div>`).join('')}
+    <div><time>${over?x.duration:'··:··'}</time>　<span class="${over?colors[x.result]:'warn'}">${step()}${over?' · '+checks()[x.result]:''}</span></div></div>
+    <div class="row termbar dim">SSH <span>·</span> preview-01 <span class="push">${tr('未连接真实主机','Offline demo')}</span></div></section>
+    <aside class="agent ${thin?'thin':''}"><div class="row head"><div class="grow"><h1>AI Agent</h1><small>preview-01</small></div>
+    <button id="thin" aria-pressed="${thin}" aria-label="${tr('切换面板宽度','Switch panel width')}">${icon('panel')}${thin?tr('标准栏','Normal'):tr('窄栏','Narrow')}</button>
+    <button id="open">${icon('history')}${tr('历史','History')}</button></div>
+    ${progress}<div class="scroll content" id="liveBody">${s.private?`<p class="warn">${tr('历史保存已关闭，仅本次可见。','History is off. Temporary results only.')}</p>`:''}
+    <div class="chat"><small>${tr('你','You')} · 11:12</small><p>${x.msg}</p></div>
+    <h3 class="row accent">${icon('term')} Agent</h3>
+    <p>${tr('已读取预览配置，原宽度为 240。','Preview settings loaded. Original width is 240.')}</p>
+    <details><summary>${tr('材料 1 份 · 文件片段','1 attachment · File excerpt')}</summary><p>${tr('只展示来源摘要。附件原文不进入任务记录。','Source only. Attachment content is not saved in the task record.')}</p></details>
+    ${chat}</div><div class="row foot">${action}</div></aside>`
+}
+function focusRequest(){
+  const body=$('liveBody'), card=body?.querySelector('.decision')
+  if(!card)return
+  const box=body.getBoundingClientRect(), target=card.getBoundingClientRect()
+  if(target.bottom>box.bottom || target.top<box.top) body.scrollTop+=target.top-box.top-6
+  focus('approval')
+}
+function returnLive(){
+  remember();view='work';work()
+  if(waiting()) focusRequest()
+  else focus(state.end&&!state.private?'record':'open')
+}
+function render(){
+  controls();compact=frame.clientWidth<820
+  if(view==='work') work();else renderHistory()
+}
+function clearFilter(){
+  origin=null; views[tab]=nav();chosen='';reading=false;renderHistory();focus('search')
+}
+function filter(){
+  const r=current()
+  if(tab==='chat' && origin){origin=null}
+  r.q=$('search').value;r.run=$('runFilter')?.value||'';r.check=$('checkFilter')?.value||''
+  r.scroll=r.detail=0;list();$('list').scrollTop=0
+  announce(tr(`找到 ${$('list').querySelectorAll('.item').length} 条记录`,`${$('list').querySelectorAll('.item').length} results`))
+}
+function restoreView(id){
+  const expanded=$('progress')?.getAttribute('aria-expanded')==='true'
+  const openChecks=[...document.querySelectorAll('details.check')].map(c=>c.open)
+  const top=$('liveBody')?.scrollTop
+  remember();render()
+  if(expanded) $('progress')?.click()
+  document.querySelectorAll('details.check').forEach((c,i)=>{if(i<openChecks.length)c.open=openChecks[i]})
+  if(top && $('liveBody')) $('liveBody').scrollTop=top
+  if(id) focus(id)
+}
+
+const actions={
+  reset(){ reset('approve',true);focus('reset') },
+  lang(){ english=!english;restoreView('lang') },
+  theme(){ light=!light;restoreView('theme') },
+  thin(){ thin=!thin;restoreView('thin') },
+  progress(){ const panel=$('stats');panel.hidden=!panel.hidden;$('progress').setAttribute('aria-expanded',String(!panel.hidden)) },
+  chatTab(){ if(tab!=='chat') showHistory('chat') },
+  taskTab(){ if(origin) toTask();else if(tab!=='task') showHistory('task') },
+  close:returnLive,return:returnLive,open:()=>showHistory('chat'),clear:clearFilter,
+  back:toList,locate,backTask:toTask,record:()=>showHistory('task','live'),
+  jump:focusRequest
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b || b.disabled) return
+  if(b.dataset.id) selectRow(b.dataset.id,e.detail===0)
+  else if(['allow','decline','reply','stop'].includes(b.id)) act(b.id)
+  else actions[b.id]?.()
+})
+document.addEventListener('change',e=>{
+  if(e.target.id==='scene'){ reset(e.target.value);focus('scene') }
+  if(['runFilter','checkFilter'].includes(e.target.id)) filter()
+})
+document.addEventListener('input',e=>{if(e.target.id==='search' && !e.isComposing) filter()})
+document.addEventListener('compositionend',e=>{if(e.target.id==='search') filter()})
+document.addEventListener('keydown',e=>{
+  if(e.isComposing || e.keyCode===229 || view!=='history' || e.target.closest('#demo,select')) return
+  if(e.key==='Escape'){
+    e.preventDefault()
+    if(origin) toTask()
+    else if(compact && reading) toList()
+    else if(current().q || current().run || current().check) clearFilter()
+    else returnLive()
+    return
+  }
+  if(e.key==='Enter' && e.target.id==='search' && chosen){e.preventDefault();selectRow(chosen,true);return}
+  if(!e.target.closest('#rail') || !['ArrowDown','ArrowUp'].includes(e.key))return
+  const rows=[...document.querySelectorAll('.item')];if(!rows.length)return
+  e.preventDefault()
+  const i=rows.indexOf(e.target), next=rows[Math.max(0,Math.min(rows.length-1,i+(e.key==='ArrowDown'?1:-1)))]
+  next.focus()
+})
+window.addEventListener('resize',()=>{
+  if(ticking)return
+  ticking=true;requestAnimationFrame(()=>{
+    ticking=false
+    if(compact!==(frame.clientWidth<820)) restoreView(document.activeElement?.id)
+  })
+})
+function tick(){
+  if(expire()) return
+  const t=remaining()
+  document.querySelectorAll('[data-time]').forEach(el=>{el.textContent=clock(t)})
+  if($('elapsed')) $('elapsed').textContent=clock(300-t)
+  if(t<=30 && !state.warned){
+    state.warned=true;document.querySelector('.status')?.classList.add('urgent');announce(tr('剩余时间不足 30 秒','30 seconds or less remaining'))
+  }
+}
+reset('approve',true)
+setInterval(tick,500)
+document.addEventListener('visibilitychange',tick)
+</script>
+</body>
+</html>

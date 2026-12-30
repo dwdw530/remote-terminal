@@ -4,6 +4,8 @@ import { normalizeAppearanceSnapshot } from '@shared/appearance'
 import type {
   AiApprovalInput,
   AiAuditEntry,
+  AiContextAttachment,
+  AiContextCaptureInput,
   AiConversationPage,
   AiConversationPageInput,
   AiConversationSearchInput,
@@ -21,6 +23,10 @@ import type {
   AiRunEvent,
   AiRunSnapshot,
   AiSendInput,
+  AiTaskDetailInput,
+  AiTaskPage,
+  AiTaskPageInput,
+  AiTaskRecordDetail,
   AiTestProviderInput,
   CommandHistoryEntry,
   CommandHistoryQuery,
@@ -29,6 +35,8 @@ import type {
   ExecResult,
   CloseImpactGuard,
   CloseImpactInput,
+  ExitDialogRequest,
+  ExitDialogResponse,
   HostkeyRequest,
   McpConfigInput,
   McpGrantInput,
@@ -54,6 +62,10 @@ import type {
   SessionInput,
   SessionMoveInput,
   SessionRecord,
+  SftpBookmark,
+  SftpBookmarkInput,
+  SftpBookmarkOpenInput,
+  SftpBookmarkOpenResult,
   RdpLaunchInput,
   RdpLaunchResult,
   SftpConflictEvent,
@@ -155,6 +167,17 @@ const api = {
       ipcRenderer.invoke(IPC.appSetUiState, input),
     getCloseImpact: (input: CloseImpactInput): Promise<Result<CloseImpactGuard>> =>
       ipcRenderer.invoke(IPC.appGetCloseImpact, input),
+    onExitDialog: (listener: (request: ExitDialogRequest) => void): (() => void) =>
+      subscribe<ExitDialogRequest>(IPC_EVENTS.exitDialog, async (request) => {
+        // A busy renderer may receive a request after the main process gave up.
+        // Only show prompts that are still live, then wait for the user's choice.
+        const ack: Result<boolean> | null = await ipcRenderer
+          .invoke(IPC.exitDialogAcknowledge, request.requestId)
+          .catch(() => null)
+        if (ack?.ok && ack.data) listener(request)
+      }),
+    respondExitDialog: (response: ExitDialogResponse): Promise<Result<boolean>> =>
+      ipcRenderer.invoke(IPC.exitDialogRespond, response),
     onMenuAction: (listener: (action: string) => void): (() => void) =>
       subscribe<string>(IPC_EVENTS.menuAction, listener)
   },
@@ -207,14 +230,28 @@ const api = {
     confirm: (requestId: string, accept: boolean): Promise<Result<boolean>> =>
       ipcRenderer.invoke(IPC.hostkeyConfirm, { requestId, accept })
   },
+  bookmarks: {
+    list: (sessionId: string): Promise<Result<SftpBookmark[]>> =>
+      ipcRenderer.invoke(IPC.bookmarksList, sessionId),
+    count: (sessionId: string): Promise<Result<number>> =>
+      ipcRenderer.invoke(IPC.bookmarksCount, sessionId),
+    save: (input: SftpBookmarkInput): Promise<Result<SftpBookmark>> =>
+      ipcRenderer.invoke(IPC.bookmarksSave, input),
+    delete: (id: string): Promise<Result<boolean>> =>
+      ipcRenderer.invoke(IPC.bookmarksDelete, id),
+    open: (input: SftpBookmarkOpenInput): Promise<
+      Result<SftpBookmarkOpenResult> & { failedSide?: 'local' | 'remote' }
+    > =>
+      ipcRenderer.invoke(IPC.bookmarksOpen, input)
+  },
   sftp: {
     openPanel: (): Promise<Result<SftpStateSnapshot>> => ipcRenderer.invoke(IPC.sftpOpen),
     closePanel: (sessionId: string): Promise<Result<boolean>> =>
       ipcRenderer.invoke(IPC.sftpClose, sessionId),
     listLocal: (path?: string): Promise<Result<SftpListing>> =>
       ipcRenderer.invoke(IPC.sftpListLocal, path),
-    listRemote: (sessionId: string, path?: string): Promise<Result<SftpListing>> =>
-      ipcRenderer.invoke(IPC.sftpListRemote, { sessionId, path }),
+    listRemote: (sessionId: string, path?: string, allowConnect = true): Promise<Result<SftpListing>> =>
+      ipcRenderer.invoke(IPC.sftpListRemote, { sessionId, path, allowConnect }),
     pickPaths: (input: SftpPickPathsInput): Promise<Result<string[]>> =>
       ipcRenderer.invoke(IPC.sftpPickPaths, input),
     upload: (input: SftpUploadInput): Promise<Result<string[]>> =>
@@ -291,8 +328,20 @@ const api = {
       title?: string
     ): Promise<Result<AiConversationSummary>> =>
       ipcRenderer.invoke(IPC.aiConversationCreate, { sessionId, title }),
-    deleteConversation: (conversationId: string): Promise<Result<boolean>> =>
-      ipcRenderer.invoke(IPC.aiConversationDelete, conversationId),
+    deleteConversation: (sessionId: string, conversationId: string): Promise<Result<boolean>> =>
+      ipcRenderer.invoke(IPC.aiConversationDelete, { sessionId, conversationId }),
+    listTaskPage: (input: AiTaskPageInput): Promise<Result<AiTaskPage>> =>
+      ipcRenderer.invoke(IPC.aiTaskPage, input),
+    getTaskDetail: (
+      input: AiTaskDetailInput
+    ): Promise<Result<AiTaskRecordDetail | null>> =>
+      ipcRenderer.invoke(IPC.aiTaskDetail, input),
+    captureContext: (input: AiContextCaptureInput): Promise<Result<AiContextAttachment>> =>
+      ipcRenderer.invoke(IPC.aiContextCapture, input),
+    discardContext: (id: string): Promise<Result<boolean>> =>
+      ipcRenderer.invoke(IPC.aiContextDiscard, id),
+    discardContextSession: (sessionId: string): Promise<Result<number>> =>
+      ipcRenderer.invoke(IPC.aiContextDiscardSession, sessionId),
     onRunEvent: (listener: (event: AiRunEvent) => void): (() => void) =>
       subscribe<AiRunEvent>(IPC_EVENTS.aiRunEvent, listener)
   },

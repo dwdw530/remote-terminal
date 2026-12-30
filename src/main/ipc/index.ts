@@ -49,6 +49,13 @@ import { terminalManager, terminalLogManager } from '../ssh/shell'
 import { sftpManager } from '../sftp/manager'
 import { listLocal, pickLocalPaths } from '../sftp/local'
 import { sftpConnection } from '../sftp/connection'
+import { BookmarkDirectoryError, openSftpBookmark } from '../sftp/bookmarkNavigation'
+import {
+  countBookmarks,
+  deleteBookmark,
+  listBookmarks,
+  saveBookmark
+} from '../store/bookmarks'
 import {
   deleteProvider,
   getProviderWithKey,
@@ -64,15 +71,19 @@ import {
 } from '../ai/validation'
 import { testProviderConnection } from '../ai/llm'
 import { createAiFetch } from '../ai/http'
-import { agentRunner, listAuditLog } from '../ai/runtime'
+import { agentRunner, contextAttachmentStore, listAuditLog } from '../ai/runtime'
+import { startRunReleasingAttachments } from '../ai/contextAttachments'
 import {
   clearHistory,
+  conversationOwner,
   createConversation,
   deleteConversation,
   getHistory,
   getMessagePage,
+  getTaskDetail,
   listConversations,
   listConversationsPage,
+  listTaskPage,
   searchConversations
 } from '../ai/history'
 import { getSettings, settingsEvents, updateSettings } from '../store/settings'
@@ -86,7 +97,7 @@ import {
   deleteCommandHistory,
   clearCommandHistory
 } from '../efficiency/history'
-import { tr } from '../i18n'
+import { tr, trFormat } from '../i18n'
 import {
   RELEASE_CONFIG,
   isAllowedReleaseUrl,
@@ -95,8 +106,9 @@ import {
 import type { MonitorManager } from '../monitor/manager'
 import type { McpController } from '../mcp'
 import type { AppearanceController } from '../appearance'
-import { getInstallGuard, setMainUiState } from '../exitGuard'
+import { acknowledgeExitDialog, getInstallGuard, respondExitDialog, setMainUiState } from '../exitGuard'
 import type {
+  AiContextCaptureInput,
   AiRunEvent,
   AiSendInput,
   CommandHistoryQuery,
@@ -104,10 +116,13 @@ import type {
   ConflictPolicy,
   RemoteTextEol,
   RemoteTextEncoding,
+  SftpBookmarkInput,
+  SftpBookmarkOpenInput,
   SftpConflictEvent,
   SftpCreateDirInput,
   SftpDeleteInput,
   SftpDownloadInput,
+  SftpListRemoteInput,
   SftpPickPathsInput,
   SftpReadFileInput,
   SftpRenameInput,
@@ -193,13 +208,13 @@ function parseConflictPolicy(value: unknown): ConflictPolicy {
   throw new Error('无效的冲突处理策略')
 }
 
-function parseRemoteList(payload: unknown): { sessionId: string; path?: string } {
+function parseRemoteList(payload: unknown): SftpListRemoteInput {
   if (!payload || typeof payload !== 'object') throw new Error('无效的文件列表参数')
   const o = payload as Record<string, unknown>
   const sessionId = typeof o.sessionId === 'string' ? o.sessionId.trim() : ''
   if (!sessionId) throw new Error('缺少会话 ID')
   const targetPath = typeof o.path === 'string' && o.path.trim() ? o.path.trim() : undefined
-  return { sessionId, path: targetPath }
+  return { sessionId, path: targetPath, allowConnect: o.allowConnect === true }
 }
 
 function parseUploadInput(payload: unknown): SftpUploadInput {
@@ -557,6 +572,7 @@ export function registerIpc(
     [IPC.sessionDelete]: async (payload) => {
       if (typeof payload === 'string' && payload) {
         agentRunner.cancelAllForSession(payload)
+        contextAttachmentStore.discardSession(payload)
         await portForwardManager.stopSession(payload)
         sshPool.disconnect(payload)
       }
@@ -696,6 +712,8 @@ export function registerIpc(
       version: app.getVersion(),
       platform: process.platform
     }),
+    [IPC.exitDialogAcknowledge]: (payload) => acknowledgeExitDialog(payload),
+    [IPC.exitDialogRespond]: (payload) => respondExitDialog(payload),
     [IPC.appSetUiState]: (payload) => {
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
         throw new Error('无效的界面状态参数')
@@ -834,8 +852,35 @@ export function registerIpc(
     },
     [IPC.sftpListRemote]: (payload) => {
       const parsed = parseRemoteList(payload)
-      return sftpManager.listRemote(parsed.sessionId, parsed.path)
+      return sftpManager.listRemote(parsed.sessionId, parsed.path, parsed.allowConnect)
     },
+    [IPC.bookmarksList]: (payload) => {
+      if (typeof payload !== 'string' || !payload.trim()) throw new Error('缺少会话 ID')
+      return listBookmarks(payload.trim())
+    },
+    [IPC.bookmarksCount]: (payload) => {
+      if (typeof payload !== 'string' || !payload.trim()) throw new Error('缺少会话 ID')
+      return countBookmarks(payload.trim())
+    },
+    [IPC.bookmarksSave]: (payload) => {
+      const input = payload as SftpBookmarkInput
+      if (input?.rebind === true && !sftpConnection.hasBrowsed(input.sessionId, input.remotePath)) {
+        throw new Error('请先在当前连接中成功浏览该远端目录，再重新绑定书签')
+      }
+      return saveBookmark(input)
+    },
+    [IPC.bookmarksDelete]: (payload) => {
+      deleteBookmark(payload)
+      return true
+    },
+    [IPC.bookmarksOpen]: (payload) => openSftpBookmark(payload as SftpBookmarkOpenInput, {
+      connectionId: (id) => {
+        if (sshPool.status(id) === 'connecting') throw new Error('会话正在连接，请稍后再打开书签')
+        return sshPool.connectionId(id)
+      },
+      remote: (id, path, signal) => sftpManager.listRemote(id, path, false, signal),
+      local: listLocal
+    }),
     [IPC.sftpPickPaths]: (payload) => pickLocalPaths(parsePickInput(payload)),
     [IPC.sftpUpload]: (payload) => sftpManager.upload(parseUploadInput(payload)),
     [IPC.sftpDownload]: (payload) => sftpManager.download(parseDownloadInput(payload)),
@@ -901,9 +946,20 @@ export function registerIpc(
     [IPC.aiRunStart]: (payload) => {
       if (!payload || typeof payload !== 'object') throw new Error('无效的 Agent 请求')
       const o = payload as Record<string, unknown>
+      const sessionId = requireString(o.sessionId, '请选择目标会话')
+      if (o.verificationChecks !== undefined && !Array.isArray(o.verificationChecks)) {
+        throw new Error('验收项必须为数组')
+      }
+      const attachmentIds = o.attachmentIds === undefined ? [] : o.attachmentIds
+      // Attachments are resolved only from main-process captures owned by this host;
+      // renderer-supplied body text is never accepted.
+      const resolvedAttachments = contextAttachmentStore.resolveForSend(
+        attachmentIds,
+        sessionId
+      )
       const input: AiSendInput = {
         providerId: requireString(o.providerId, '请选择 AI Provider'),
-        sessionId: requireString(o.sessionId, '请选择目标会话'),
+        sessionId,
         conversationId:
           typeof o.conversationId === 'string' && o.conversationId.trim()
             ? o.conversationId.trim()
@@ -911,9 +967,27 @@ export function registerIpc(
         prompt: typeof o.prompt === 'string' ? o.prompt : '',
         analyzeOnly: o.analyzeOnly === true,
         terminalId: typeof o.terminalId === 'string' && o.terminalId.trim() ? o.terminalId.trim() : undefined,
-        requireConversation: o.requireConversation === true
+        requireConversation: o.requireConversation === true,
+        verificationChecks: Array.isArray(o.verificationChecks)
+          ? (o.verificationChecks as AiSendInput['verificationChecks'])
+          : undefined,
+        resolvedAttachments
       }
-      return agentRunner.start(input)
+      return startRunReleasingAttachments(contextAttachmentStore, resolvedAttachments, () =>
+        agentRunner.start(input)
+      )
+    },
+    [IPC.aiContextCapture]: (payload) => {
+      if (!payload || typeof payload !== 'object') throw new Error('无效的附件请求')
+      return contextAttachmentStore.capture(payload as AiContextCaptureInput)
+    },
+    [IPC.aiContextDiscard]: (payload) => {
+      if (typeof payload !== 'string' || !payload.trim()) throw new Error('无效的附件标识')
+      return contextAttachmentStore.discard(payload.trim())
+    },
+    [IPC.aiContextDiscardSession]: (payload) => {
+      if (typeof payload !== 'string' || !payload.trim()) throw new Error('无效的会话标识')
+      return contextAttachmentStore.discardSession(payload.trim())
     },
     [IPC.aiRunCancel]: (payload) => agentRunner.cancel(payload),
     [IPC.aiRunList]: () => agentRunner.listRuns(),
@@ -948,7 +1022,14 @@ export function registerIpc(
       const limit = Number(o.limit)
       return getHistory(o.sessionId, Number.isFinite(limit) ? limit : undefined, o.conversationId)
     },
-    [IPC.aiHistoryClear]: (payload) => clearHistory(payload),
+    [IPC.aiHistoryClear]: (payload) => {
+      if (typeof payload !== 'string' || !payload.trim()) throw new Error('缺少会话 ID')
+      const sid = payload.trim()
+      if (agentRunner.hasActiveRunForSession(sid)) {
+        throw new Error('该主机有 Agent 任务正在运行，请先停止或等待完成')
+      }
+      return clearHistory(sid)
+    },
     [IPC.aiConversations]: (payload) => listConversations(payload),
     [IPC.aiConversationPage]: (payload) => listConversationsPage(payload),
     [IPC.aiConversationSearch]: (payload) => searchConversations(payload),
@@ -960,7 +1041,27 @@ export function registerIpc(
       const title = typeof o.title === 'string' ? o.title : undefined
       return createConversation(sessionId, title)
     },
-    [IPC.aiConversationDelete]: (payload) => deleteConversation(payload),
+    [IPC.aiConversationDelete]: (payload) => {
+      let sessionId = ''
+      let conversationId = ''
+      if (typeof payload === 'string' && payload.trim()) {
+        conversationId = payload.trim()
+        sessionId = conversationOwner(conversationId) ?? ''
+        if (!sessionId) return false
+      } else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const o = payload as Record<string, unknown>
+        sessionId = typeof o.sessionId === 'string' ? o.sessionId.trim() : ''
+        conversationId = typeof o.conversationId === 'string' ? o.conversationId.trim() : ''
+      }
+      if (!sessionId) throw new Error('缺少会话 ID')
+      if (!conversationId) throw new Error('缺少对话 ID')
+      if (agentRunner.hasActiveRunForSession(sessionId)) {
+        throw new Error('该主机有 Agent 任务正在运行，请先停止或等待完成')
+      }
+      return deleteConversation(conversationId, sessionId)
+    },
+    [IPC.aiTaskPage]: (payload) => listTaskPage(payload),
+    [IPC.aiTaskDetail]: (payload) => getTaskDetail(payload),
     [IPC.monitorStart]: (payload) => {
       const parsed = parseMonitorSubscribe(payload)
       return localizeMonitorSnapshot(monitorManager.start(parsed.sessionId, parsed.subscriberId))
@@ -1027,6 +1128,16 @@ export function registerIpc(
       try {
         return { ok: true, data: await handler(payload) }
       } catch (err) {
+        if (err instanceof BookmarkDirectoryError) {
+          const message = err.side === 'local'
+            ? '本地无法打开 {path}：{reason}。两个文件栏均保留在原位置。'
+            : '远端无法打开 {path}：{reason}。两个文件栏均保留在原位置。'
+          return {
+            ok: false,
+            failedSide: err.side,
+            error: trFormat(message, { path: err.path, reason: tr(err.message) })
+          }
+        }
         const message = err instanceof Error ? err.message : '未知错误'
         return { ok: false, error: tr(message) }
       }

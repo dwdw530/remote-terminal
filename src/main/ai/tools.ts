@@ -1,4 +1,4 @@
-import type { AiPlanStep, MonitorSnapshot, SessionNetworkContext } from '@shared/types'
+import type { AiPlanStep, AiToolOutcomeKind, MonitorSnapshot, SessionNetworkContext } from '@shared/types'
 import { sshPool } from '../ssh/pool'
 import { terminalManager } from '../ssh/shell'
 import { sftpConnection } from '../sftp/connection'
@@ -7,6 +7,7 @@ import { decodeTextBuffer, encodeText } from '../sftp/text'
 import { encodeCommandForCwd, isUnexpandedSftpPath, redactSensitive, resolveRemotePath } from './risk'
 import { formatMonitorSnapshot } from './monitorFormat'
 import { formatPortForwardList } from './networkContext'
+import { classifyExecResult } from './execOutcome.ts'
 import type { WritePreviewBaseline } from './writePreview'
 import { createHash, randomUUID } from 'crypto'
 
@@ -33,12 +34,29 @@ export interface ToolContext {
   getNetworkContext?: (sessionId: string) => SessionNetworkContext | null
   /** Optional UI language provider for tool output formatting. */
   getLanguage?: () => 'en' | 'zh'
+  /** Runner-provided handler for verify_check: only user-confirmed definitions are runnable. */
+  runVerificationCheck?: (checkId: string) => Promise<ToolExecutionResult>
 }
 
 export interface PaginatedOutput {
   chunk: string
   totalPages: number
   page: number
+}
+
+export interface ToolExecutionOutcome {
+  kind: AiToolOutcomeKind
+  exitCode?: number | null
+  timedOut?: boolean
+  cancelled?: boolean
+  truncated?: boolean
+  /** True when the result could not be confirmed (for example the connection dropped). */
+  resultUnknown?: boolean
+  /** write_file: true once the write was confirmed at the SFTP layer. */
+  wrote?: boolean
+  /** Structured command streams (bounded by exec limits); used for verification checks. */
+  stdout?: string
+  stderr?: string
 }
 
 export interface ToolExecutionResult {
@@ -48,6 +66,10 @@ export interface ToolExecutionResult {
   suggestion?: string
   /** Optional model-assessed risk supplied by the model alongside arguments. */
   modelRisk?: 'low' | 'medium' | 'high' | null
+  /** Structured, authoritative execution outcome; runner/UI must use this instead of parsing output. */
+  outcome?: ToolExecutionOutcome
+  /** Structured pagination info when the output was split into pages. */
+  pagination?: { page: number; totalPages: number }
 }
 
 const PAGE_SIZE_CHARS = 8000
@@ -64,6 +86,21 @@ function connectionError(ctx: ToolContext): string | null {
     return 'SSH 连接状态已变更，已取消执行已审批操作'
   }
   return null
+}
+
+/** True when the session connection is gone or drifted from the expected generation. */
+function connectionStateLost(ctx: ToolContext): boolean {
+  const current = sshPool.connectionId(ctx.sessionId)
+  if (current === null) return true
+  if (ctx.expectedConnectionId !== undefined && current !== ctx.expectedConnectionId) return true
+  return false
+}
+
+/** Error-message heuristic used only to flag unknown outcomes, never to derive exit codes. */
+function looksLikeConnectionLoss(message: string): boolean {
+  return /connection|连接|channel|not connected|ECONNRESET|EPIPE|closed|disconnected/i.test(
+    message
+  )
 }
 
 /** Returns the target of a standalone "cd" command, or null when it is not a pure cd. */
@@ -84,9 +121,13 @@ function parsePureCd(command: string): string | null {
 }
 
 /** Splits a long output into pages and registers them in the run-scoped pagination map. */
-function paginateOutput(ctx: ToolContext, text: string, label: string): string {
+function paginateOutput(
+  ctx: ToolContext,
+  text: string,
+  label: string
+): { output: string; pagination?: { page: number; totalPages: number } } {
   const totalPages = Math.max(1, Math.ceil(text.length / PAGE_SIZE_CHARS))
-  if (totalPages <= 1) return text
+  if (totalPages <= 1) return { output: text }
   const outputId = randomUUID().slice(0, 8)
   const pages: string[] = []
   for (let i = 0; i < totalPages; i++) {
@@ -98,10 +139,12 @@ function paginateOutput(ctx: ToolContext, text: string, label: string): string {
   for (let i = 1; i < totalPages; i++) {
     ctx.pagination.set(`${outputId}#${i + 1}`, { chunk: pages[i], totalPages, page: i + 1 })
   }
-  return (
-    `${pages[0]}\n[${label} 内容较长，共 ${totalPages} 页，已返回第 1 页。` +
-    `可用 read_output 工具并传入 output_id="${outputId}", page=1..${totalPages} 继续读取。]`
-  )
+  return {
+    output:
+      `${pages[0]}\n[${label} 内容较长，共 ${totalPages} 页，已返回第 1 页。` +
+      `可用 read_output 工具并传入 output_id="${outputId}", page=1..${totalPages} 继续读取。]`,
+    pagination: { page: 1, totalPages }
+  }
 }
 
 // Error-to-suggestion mapping for common failures.
@@ -158,11 +201,12 @@ export async function executeTool(
   const modelRisk =
     modelRiskRaw === 'low' || modelRiskRaw === 'medium' || modelRiskRaw === 'high' ? modelRiskRaw : null
 
-  const fail = (message: string): ToolExecutionResult => ({
+  const fail = (message: string, outcome: ToolExecutionOutcome = { kind: 'error' }): ToolExecutionResult => ({
     output: '',
     error: message,
     suggestion: suggestForError(message, name),
-    modelRisk
+    modelRisk,
+    outcome
   })
 
   switch (name) {
@@ -171,7 +215,7 @@ export async function executeTool(
       if (!command) return fail('command 不能为空')
       if (command.length > 4000) return fail('command 过长')
       const preConnErr = connectionError(ctx)
-      if (preConnErr) return fail(preConnErr)
+      if (preConnErr) return fail(preConnErr, { kind: 'connection_lost', resultUnknown: true })
       const expectedConnId = ctx.expectedConnectionId ?? sshPool.connectionId(ctx.sessionId)
       const cwd =
         typeof args.cwd === 'string' && args.cwd.trim()
@@ -195,12 +239,30 @@ export async function executeTool(
       ctx.signal.addEventListener('abort', onAbort, { once: true })
       try {
         const execOutcome = await execPromise
-        if (!execOutcome) return fail('SSH 连接已断开，请先重新连接会话')
+        if (!execOutcome) {
+          return fail('SSH 连接已断开，结果未知', {
+            kind: 'connection_lost',
+            resultUnknown: true
+          })
+        }
         if (expectedConnId === null || execOutcome.connectionId !== expectedConnId) {
-          return fail('SSH 连接状态已变更，已取消执行已审批操作')
+          return fail('SSH 连接状态已变更，结果未知', {
+            kind: 'connection_lost',
+            resultUnknown: true
+          })
         }
         const result = execOutcome.result
-        if (result.cancelled) return fail('命令已取消')
+        const classified = classifyExecResult(result)
+        const structured: ToolExecutionOutcome = {
+          kind: classified.kind,
+          exitCode: classified.exitCode,
+          timedOut: classified.timedOut,
+          cancelled: classified.cancelled,
+          truncated: classified.truncated,
+          resultUnknown: classified.resultUnknown,
+          stdout: redactSensitive(classified.stdout),
+          stderr: redactSensitive(classified.stderr)
+        }
         const parts: string[] = []
         if (result.timedOut) parts.push('[命令超时]')
         if (result.truncated) parts.push('[输出已截断]')
@@ -209,21 +271,37 @@ export async function executeTool(
         if (result.stderr) parts.push(`stderr:\n${result.stderr}`)
         // Only a pure standalone `cd` that succeeded updates the agent cwd.
         const cdTarget = parsePureCd(command)
-        if (cdTarget !== null && result.exitCode === 0) {
+        if (cdTarget !== null && result.exitCode === 0 && !result.timedOut && !result.cancelled) {
           if (cdTarget.startsWith('/')) ctx.setCwd(resolveRemotePath(cdTarget, cwd))
           else if (cdTarget === '~' || cdTarget === '$HOME') ctx.setCwd('/')
           else ctx.setCwd(resolveRemotePath(cdTarget, cwd))
         }
         const redacted = redactSensitive(parts.join('\n'))
-        const output = paginateOutput(ctx, redacted, '命令输出')
+        const paged = paginateOutput(ctx, redacted, '命令输出')
         const failureSuggestion =
-          result.exitCode !== 0 && result.exitCode !== null
+          result.exitCode !== 0 && result.exitCode !== null && !result.timedOut && !result.cancelled
             ? (result.stderr ? suggestForError(result.stderr, name) ?? '命令以非零退出码结束；检查 stderr 内容并调整命令参数。' : '命令以非零退出码结束；检查是否缺少参数、路径或权限。')
-            : undefined
-        return { output, suggestion: failureSuggestion, modelRisk }
+            : result.timedOut
+              ? '命令超时；如只是诊断，可缩小范围或适当提高 timeoutMs 后重新执行只读命令。'
+              : undefined
+        return {
+          output: paged.output,
+          pagination: paged.pagination,
+          error: result.cancelled ? '命令已取消' : undefined,
+          suggestion: failureSuggestion,
+          modelRisk,
+          outcome: structured
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        return fail(message)
+        const currentId = sshPool.connectionId(ctx.sessionId)
+        if (currentId === null || (expectedConnId !== null && currentId !== expectedConnId)) {
+          return fail(`SSH 连接中断，命令结果未知：${message}`, {
+            kind: 'connection_lost',
+            resultUnknown: true
+          })
+        }
+        return fail(message, { kind: 'error' })
       } finally {
         ctx.signal.removeEventListener('abort', onAbort)
       }
@@ -243,7 +321,12 @@ export async function executeTool(
         entry.page < entry.totalPages
           ? `\n[还有 ${entry.totalPages - entry.page} 页；继续读取请使用 output_id="${outputId}", page=${entry.page + 1}]`
           : '\n[已到达最后一页]'
-      return { output: `${header}\n${entry.chunk}${footer}`, modelRisk }
+      return {
+        output: `${header}\n${entry.chunk}${footer}`,
+        pagination: { page: entry.page, totalPages: entry.totalPages },
+        modelRisk,
+        outcome: { kind: 'success' }
+      }
     }
     case 'read_terminal_output': {
       const maxCharsRaw = Number(args.max_chars)
@@ -257,7 +340,14 @@ export async function executeTool(
         terminalManager.readBuffer(ctx.terminalId, 256)
         ? ctx.terminalId
         : ids[ids.length - 1]
-      if (!terminalId) return { output: '当前会话没有可读取的交互式终端输出', error: undefined, modelRisk }
+      if (!terminalId) {
+        return {
+          output: '当前会话没有可读取的交互式终端输出',
+          error: undefined,
+          modelRisk,
+          outcome: { kind: 'success' }
+        }
+      }
       let text = terminalManager.readCleanBuffer(terminalId, maxChars)
       if (filter) {
         text = text
@@ -267,69 +357,94 @@ export async function executeTool(
       }
       return {
         output: redactSensitive(text || '（终端输出为空）'),
-        modelRisk
+        modelRisk,
+        outcome: { kind: 'success' }
       }
     }
     case 'list_dir': {
       const target = typeof args.path === 'string' ? args.path.trim() : ''
       if (!target) return fail('path 不能为空')
       const preConnErr = connectionError(ctx)
-      if (preConnErr) return fail(preConnErr)
+      if (preConnErr) {
+        return fail(preConnErr, { kind: 'connection_lost', resultUnknown: true })
+      }
       try {
-        const sftp = await sftpConnection.getChannel(ctx.sessionId)
-        const postConnErr = connectionError(ctx)
-        if (postConnErr) return fail(postConnErr)
-        const dir = resolveRemotePath(target, ctx.getCwd())
-        if (isUnexpandedSftpPath(dir)) {
-          return fail('SFTP 路径请使用绝对路径，不支持未展开的 ~')
-        }
-        const entries = await readdirRemote(sftp, dir)
-        const lines = entries
-          .filter((e) => e.filename !== '.' && e.filename !== '..')
-          .map((e) => {
-            const kind = e.attrs.isDirectory ? 'DIR ' : e.attrs.isSymlink ? 'LNK ' : 'FILE'
-            return `${kind} ${String(e.attrs.size).padStart(10)} ${e.filename}`
-          })
-        const output = paginateOutput(ctx, lines.length > 0 ? lines.join('\n') : '（空目录）', '目录列表')
-        return { output, modelRisk }
+        return await sftpConnection.withChannel(ctx.sessionId, async (sftp) => {
+          const postConnErr = connectionError(ctx)
+          if (postConnErr) return fail(postConnErr)
+          const dir = resolveRemotePath(target, ctx.getCwd())
+          if (isUnexpandedSftpPath(dir)) {
+            return fail('SFTP 路径请使用绝对路径，不支持未展开的 ~')
+          }
+          const entries = await readdirRemote(sftp, dir)
+          const lines = entries
+            .filter((e) => e.filename !== '.' && e.filename !== '..')
+            .map((e) => {
+              const kind = e.attrs.isDirectory ? 'DIR ' : e.attrs.isSymlink ? 'LNK ' : 'FILE'
+              return `${kind} ${String(e.attrs.size).padStart(10)} ${e.filename}`
+            })
+          const paged = paginateOutput(
+            ctx,
+            lines.length > 0 ? lines.join('\n') : '（空目录）',
+            '目录列表'
+          )
+          return {
+            output: paged.output,
+            pagination: paged.pagination,
+            modelRisk,
+            outcome: { kind: 'success' }
+          }
+        })
       } catch (err) {
-        return fail(err instanceof Error ? err.message : String(err))
+        const message = err instanceof Error ? err.message : String(err)
+        const lost = looksLikeConnectionLoss(message)
+        return fail(message, { kind: lost ? 'connection_lost' : 'error', resultUnknown: lost })
       }
     }
     case 'read_file': {
       const target = typeof args.path === 'string' ? args.path.trim() : ''
       if (!target) return fail('path 不能为空')
       const preConnErr = connectionError(ctx)
-      if (preConnErr) return fail(preConnErr)
+      if (preConnErr) {
+        return fail(preConnErr, { kind: 'connection_lost', resultUnknown: true })
+      }
       try {
-        const sftp = await sftpConnection.getChannel(ctx.sessionId)
-        const postConnErr = connectionError(ctx)
-        if (postConnErr) return fail(postConnErr)
-        const filePath = resolveRemotePath(target, ctx.getCwd())
-        if (isUnexpandedSftpPath(filePath)) {
-          return fail('SFTP 路径请使用绝对路径，不支持未展开的 ~')
-        }
-        const linkStat = await lstatRemoteOptional(sftp, filePath)
-        if (linkStat?.isSymlink) {
-          return fail('不支持直接读写符号链接，请使用目标真实路径')
-        }
-        const stat = await statRemoteOptional(sftp, filePath)
-        if (!stat) return fail('文件不存在')
-        if (!stat.isFile) return fail('只能读取普通文件')
-        if (stat.size > MAX_READ_FILE_BYTES) {
-          return fail(`文件超过 ${MAX_READ_FILE_BYTES / 1024} KB，无法读取`)
-        }
-        const buf = await readRemoteFile(sftp, filePath, MAX_READ_FILE_BYTES)
-        const decoded = decodeTextBuffer(buf)
-        const redacted = redactSensitive(decoded.content)
-        const output = paginateOutput(
-          ctx,
-          `# ${filePath} (${decoded.encoding.toUpperCase()}, ${decoded.eol.toUpperCase()}${decoded.bom ? ', BOM' : ''}, ${decoded.content.length} chars)\n${redacted}`,
-          '文件内容'
-        )
-        return { output, modelRisk }
+        return await sftpConnection.withChannel(ctx.sessionId, async (sftp) => {
+          const postConnErr = connectionError(ctx)
+          if (postConnErr) return fail(postConnErr)
+          const filePath = resolveRemotePath(target, ctx.getCwd())
+          if (isUnexpandedSftpPath(filePath)) {
+            return fail('SFTP 路径请使用绝对路径，不支持未展开的 ~')
+          }
+          const linkStat = await lstatRemoteOptional(sftp, filePath)
+          if (linkStat?.isSymlink) {
+            return fail('不支持直接读写符号链接，请使用目标真实路径')
+          }
+          const stat = await statRemoteOptional(sftp, filePath)
+          if (!stat) return fail('文件不存在')
+          if (!stat.isFile) return fail('只能读取普通文件')
+          if (stat.size > MAX_READ_FILE_BYTES) {
+            return fail(`文件超过 ${MAX_READ_FILE_BYTES / 1024} KB，无法读取`)
+          }
+          const buf = await readRemoteFile(sftp, filePath, MAX_READ_FILE_BYTES)
+          const decoded = decodeTextBuffer(buf)
+          const redacted = redactSensitive(decoded.content)
+          const paged = paginateOutput(
+            ctx,
+            `# ${filePath} (${decoded.encoding.toUpperCase()}, ${decoded.eol.toUpperCase()}${decoded.bom ? ', BOM' : ''}, ${decoded.content.length} chars)\n${redacted}`,
+            '文件内容'
+          )
+          return {
+            output: paged.output,
+            pagination: paged.pagination,
+            modelRisk,
+            outcome: { kind: 'success' }
+          }
+        })
       } catch (err) {
-        return fail(err instanceof Error ? err.message : String(err))
+        const message = err instanceof Error ? err.message : String(err)
+        const lost = looksLikeConnectionLoss(message)
+        return fail(message, { kind: lost ? 'connection_lost' : 'error', resultUnknown: lost })
       }
     }
     case 'write_file': {
@@ -346,64 +461,78 @@ export async function executeTool(
       }
       const createOnly = args.create_only === true
       const preConnErr = connectionError(ctx)
-      if (preConnErr) return fail(preConnErr)
+      if (preConnErr) {
+        return fail(preConnErr, { kind: 'connection_lost', resultUnknown: true })
+      }
       try {
-        const sftp = await sftpConnection.getChannel(ctx.sessionId)
-        const postConnErr = connectionError(ctx)
-        if (postConnErr) return fail(postConnErr)
-        const filePath = resolveRemotePath(target, ctx.getCwd())
-        if (isUnexpandedSftpPath(filePath)) {
-          return fail('SFTP 路径请使用绝对路径，不支持未展开的 ~')
-        }
-        const linkStat = await lstatRemoteOptional(sftp, filePath)
-        if (linkStat?.isSymlink) {
-          return fail('不支持直接读写符号链接，请使用目标真实路径')
-        }
-        const existing = await statRemoteOptional(sftp, filePath)
-        if (createOnly && existing) return fail('目标文件已存在')
-        if (existing && !existing.isFile) return fail('只能写入普通文件')
-        // Pre-submit re-check: refuse to overwrite when the file changed after preview.
-        if (ctx.writeBaseline) {
-          const baseline = ctx.writeBaseline
-          if (baseline.path !== filePath) return fail('远端写入目标已变化，已取消写入')
-          if (baseline.exists) {
-            if (!existing) return fail('远端文件在提交前已被删除，已取消写入')
-            if (!existing.isFile) return fail('远端写入目标已变化，已取消写入')
-            if (existing.size !== baseline.size) return fail('远端文件在提交前已变化，已取消写入')
-            const currentBytes = await readRemoteFile(sftp, filePath, baseline.size + 1)
-            const digest = createHash('sha256').update(currentBytes).digest('hex')
-            if (currentBytes.length !== baseline.size || digest !== baseline.digest) {
-              return fail('远端文件在提交前已变化，已取消写入')
+        return await sftpConnection.withChannel(ctx.sessionId, async (sftp) => {
+          const postConnErr = connectionError(ctx)
+          if (postConnErr) return fail(postConnErr)
+          const filePath = resolveRemotePath(target, ctx.getCwd())
+          if (isUnexpandedSftpPath(filePath)) {
+            return fail('SFTP 路径请使用绝对路径，不支持未展开的 ~')
+          }
+          const linkStat = await lstatRemoteOptional(sftp, filePath)
+          if (linkStat?.isSymlink) {
+            return fail('不支持直接读写符号链接，请使用目标真实路径')
+          }
+          const existing = await statRemoteOptional(sftp, filePath)
+          if (createOnly && existing) return fail('目标文件已存在')
+          if (existing && !existing.isFile) return fail('只能写入普通文件')
+          // Pre-submit re-check: refuse to overwrite when the file changed after preview.
+          if (ctx.writeBaseline) {
+            const baseline = ctx.writeBaseline
+            if (baseline.path !== filePath) return fail('远端写入目标已变化，已取消写入')
+            if (baseline.exists) {
+              if (!existing) return fail('远端文件在提交前已被删除，已取消写入')
+              if (!existing.isFile) return fail('远端写入目标已变化，已取消写入')
+              if (existing.size !== baseline.size) return fail('远端文件在提交前已变化，已取消写入')
+              const currentBytes = await readRemoteFile(sftp, filePath, baseline.size + 1)
+              const digest = createHash('sha256').update(currentBytes).digest('hex')
+              if (currentBytes.length !== baseline.size || digest !== baseline.digest) {
+                return fail('远端文件在提交前已变化，已取消写入')
+              }
+            } else if (existing) {
+              return fail('远端文件在提交前已出现，已取消写入')
             }
-          } else if (existing) {
-            return fail('远端文件在提交前已出现，已取消写入')
           }
-        }
-        // Normalize to LF so content round-trips consistently; encode GBK when asked.
-        const normalized = content.replace(/\r\n/g, '\n')
-        const data =
-          encoding === 'gbk'
-            ? encodeText(normalized, 'gbk', 'lf', false)
-            : Buffer.from(normalized, 'utf8')
-        const tempPath = `${filePath}.${randomUUID()}.part`
-        try {
-          await writeRemoteFile(sftp, tempPath, data)
-          await renameReplaceRemote(sftp, tempPath, filePath)
-        } catch (err) {
+          // Normalize to LF so content round-trips consistently; encode GBK when asked.
+          const normalized = content.replace(/\r\n/g, '\n')
+          const data =
+            encoding === 'gbk'
+              ? encodeText(normalized, 'gbk', 'lf', false)
+              : Buffer.from(normalized, 'utf8')
+          const tempPath = `${filePath}.${randomUUID()}.part`
           try {
-            await unlinkRemote(sftp, tempPath)
-          } catch {
-            // Temporary file may not have been created.
+            await writeRemoteFile(sftp, tempPath, data)
+            await renameReplaceRemote(sftp, tempPath, filePath)
+          } catch (err) {
+            try {
+              await unlinkRemote(sftp, tempPath)
+            } catch {
+              // Temporary file may not have been created.
+            }
+            const message = err instanceof Error ? err.message : String(err)
+            const lost = connectionStateLost(ctx) || looksLikeConnectionLoss(message)
+            return fail(lost ? `写入过程中连接中断，结果未知：${message}` : message, {
+              kind: lost ? 'connection_lost' : 'error',
+              resultUnknown: lost
+            })
           }
-          throw err
-        }
-        const saved = await statRemoteOptional(sftp, filePath)
-        return {
-          output: `已写入 ${filePath}（${saved?.size ?? data.length} 字节，编码 ${encoding.toUpperCase()}）`,
-          modelRisk
-        }
+          const saved = await statRemoteOptional(sftp, filePath)
+          return {
+            output: `已写入 ${filePath}（${saved?.size ?? data.length} 字节，编码 ${encoding.toUpperCase()}）；写入成功仅表示文件已保存，不代表服务已生效`,
+            modelRisk,
+            outcome: { kind: 'written', wrote: true }
+          }
+        })
       } catch (err) {
-        return fail(err instanceof Error ? err.message : String(err))
+        const message = err instanceof Error ? err.message : String(err)
+        const lost = looksLikeConnectionLoss(message)
+        return fail(lost ? `写入结果未知：${message}` : message, {
+          kind: lost ? 'connection_lost' : 'error',
+          resultUnknown: lost
+        })
       }
     }
     case 'list_port_forwards': {
@@ -411,7 +540,8 @@ export async function executeTool(
       if (!networkContext) return fail('无法获取当前会话的网络上下文')
       return {
         output: formatPortForwardList(networkContext, ctx.getLanguage?.() ?? 'zh'),
-        modelRisk
+        modelRisk,
+        outcome: { kind: 'success' }
       }
     }
     case 'get_monitor_snapshot': {
@@ -422,10 +552,16 @@ export async function executeTool(
       try {
         const snapshot = await ctx.getMonitorSnapshot(ctx.sessionId, refresh)
         if (!snapshot) return fail('无法获取监控快照')
-        return { output: formatMonitorSnapshot(snapshot), modelRisk }
+        return { output: formatMonitorSnapshot(snapshot), modelRisk, outcome: { kind: 'success' } }
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err))
       }
+    }
+    case 'verify_check': {
+      const checkId = typeof args.check_id === 'string' ? args.check_id.trim() : ''
+      if (!checkId) return fail('check_id 不能为空')
+      if (!ctx.runVerificationCheck) return fail('当前运行未配置验收检查')
+      return ctx.runVerificationCheck(checkId)
     }
     case 'update_plan': {
       if (!Array.isArray(args.steps)) return fail('steps 必须是数组')
@@ -447,7 +583,7 @@ export async function executeTool(
         })
       }
       ctx.onPlanUpdate(steps)
-      return { output: `计划已更新（${steps.length} 步）`, modelRisk }
+      return { output: `计划已更新（${steps.length} 步）`, modelRisk, outcome: { kind: 'success' } }
     }
     case 'ask_user': {
       const question = typeof args.question === 'string' ? args.question.trim() : ''
@@ -459,7 +595,7 @@ export async function executeTool(
         return fail('“只分析不执行”模式下不允许向用户提问')
       }
       const answer = await ctx.askUser(question.slice(0, 1000), options)
-      return { output: `用户回答：${answer}`, modelRisk }
+      return { output: `用户回答：${answer}`, modelRisk, outcome: { kind: 'success' } }
     }
     default:
       return fail(`未知工具：${name}`)

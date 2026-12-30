@@ -50,6 +50,7 @@ interface SessionSidebarProps {
   onMoveGroup: (input: SessionGroupMoveInput) => Promise<boolean>
   onNewSession: (groupId: string | null) => void
   onOpenTransfer: () => void
+  onManageBookmarks?: (session: SessionRecord) => void
   onNotice: (text: string, tone?: 'info' | 'error') => void
 }
 
@@ -120,6 +121,7 @@ export function SessionSidebar({
   onMoveGroup,
   onNewSession,
   onOpenTransfer,
+  onManageBookmarks,
   onNotice
 }: SessionSidebarProps): React.JSX.Element {
   useLanguage()
@@ -328,6 +330,13 @@ export function SessionSidebar({
         label: t('查看监控'),
         onSelect: () => onCrossHostAction(session, 'monitor')
       })
+      if (onManageBookmarks) {
+        items.push({
+          key: 'bookmarks',
+          label: t('管理目录书签'),
+          onSelect: () => onManageBookmarks(session)
+        })
+      }
       items.push({
         key: 'port-forward',
         label: t('管理端口转发'),

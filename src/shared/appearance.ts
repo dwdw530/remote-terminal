@@ -1,6 +1,7 @@
 import type {
   AppearanceSettings,
   ResolvedTheme,
+  TerminalCursorStyle,
   ThemeMode,
   TerminalFontFamily,
   UiDensity
@@ -17,14 +18,41 @@ export const TERMINAL_FONT_FAMILIES: readonly TerminalFontFamily[] = [
 
 export const THEME_MODES: readonly ThemeMode[] = ['dark', 'light', 'system']
 export const UI_DENSITIES: readonly UiDensity[] = ['compact', 'standard', 'comfortable']
+export const TERMINAL_CURSOR_STYLES: readonly TerminalCursorStyle[] = ['bar', 'block', 'underline']
+export const TERMINAL_SCROLLBACK_OPTIONS: readonly number[] = [2000, 5000, 10000, 20000]
 
-export const DEFAULT_APPEARANCE_SETTINGS: Readonly<AppearanceSettings> = Object.freeze({
+/** Defaults for the original six appearance fields (reset scope of "恢复外观默认值"). */
+export const DEFAULT_BASE_APPEARANCE_SETTINGS: Readonly<
+  Pick<
+    AppearanceSettings,
+    | 'themeMode'
+    | 'uiDensity'
+    | 'uiFontSize'
+    | 'terminalFontFamily'
+    | 'terminalFontSize'
+    | 'terminalLineHeight'
+  >
+> = Object.freeze({
   themeMode: 'dark',
   uiDensity: 'standard',
   uiFontSize: 13,
   terminalFontFamily: 'Cascadia Mono',
   terminalFontSize: 13.5,
   terminalLineHeight: 1.24
+})
+
+/** Defaults for the cursor & scrollback group (reset scope of "恢复本组默认值"). */
+export const DEFAULT_TERMINAL_PREFERENCE_SETTINGS: Readonly<
+  Pick<AppearanceSettings, 'terminalCursorStyle' | 'terminalCursorBlink' | 'terminalScrollbackLines'>
+> = Object.freeze({
+  terminalCursorStyle: 'bar',
+  terminalCursorBlink: true,
+  terminalScrollbackLines: 10000
+})
+
+export const DEFAULT_APPEARANCE_SETTINGS: Readonly<AppearanceSettings> = Object.freeze({
+  ...DEFAULT_BASE_APPEARANCE_SETTINGS,
+  ...DEFAULT_TERMINAL_PREFERENCE_SETTINGS
 })
 
 export const APPEARANCE_LIMITS = {
@@ -67,6 +95,18 @@ function isUiDensity(value: unknown): value is UiDensity {
   return UI_DENSITIES.some((density) => density === value)
 }
 
+function isTerminalCursorStyle(value: unknown): value is TerminalCursorStyle {
+  return TERMINAL_CURSOR_STYLES.some((style) => style === value)
+}
+
+export function isTerminalScrollbackLines(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    TERMINAL_SCROLLBACK_OPTIONS.includes(value)
+  )
+}
+
 /** Validate all appearance fields before the settings store writes any of them. */
 export function validateAppearancePatch(patch: Record<string, unknown>): Partial<AppearanceSettings> {
   const appearance: Partial<AppearanceSettings> = {}
@@ -88,16 +128,34 @@ export function validateAppearancePatch(patch: Record<string, unknown>): Partial
     if (!isUiDensity(patch.uiDensity)) throw new Error('无效的界面密度设置')
     appearance.uiDensity = patch.uiDensity
   }
+  if (patch.terminalCursorStyle !== undefined) {
+    if (!isTerminalCursorStyle(patch.terminalCursorStyle)) throw new Error('无效的终端光标形状设置')
+    appearance.terminalCursorStyle = patch.terminalCursorStyle
+  }
+  if (patch.terminalCursorBlink !== undefined) {
+    if (typeof patch.terminalCursorBlink !== 'boolean') throw new Error('无效的终端光标闪烁设置')
+    appearance.terminalCursorBlink = patch.terminalCursorBlink
+  }
+  if (patch.terminalScrollbackLines !== undefined) {
+    if (!isTerminalScrollbackLines(patch.terminalScrollbackLines)) {
+      throw new Error('终端回滚行数只能选择 2000、5000、10000 或 20000')
+    }
+    appearance.terminalScrollbackLines = patch.terminalScrollbackLines
+  }
   return appearance
 }
 
 /** Old profiles and individually damaged values retain safe, usable defaults. */
 export function parseStoredAppearanceSettings(
-  values: Record<keyof AppearanceSettings, string | null>
+  values: Partial<Record<keyof AppearanceSettings, string | null>>
 ): AppearanceSettings {
   const uiFontSize = Number(values.uiFontSize)
   const terminalFontSize = Number(values.terminalFontSize)
   const terminalLineHeight = Number(values.terminalLineHeight)
+  const terminalScrollbackLines = Number(values.terminalScrollbackLines)
+  const blinkRaw = values.terminalCursorBlink
+  const terminalCursorBlink =
+    blinkRaw === 'true' ? true : blinkRaw === 'false' ? false : DEFAULT_APPEARANCE_SETTINGS.terminalCursorBlink
   return {
     themeMode: isThemeMode(values.themeMode)
       ? values.themeMode
@@ -116,11 +174,18 @@ export function parseStoredAppearanceSettings(
       : DEFAULT_APPEARANCE_SETTINGS.terminalFontSize,
     terminalLineHeight: isValidNumber('terminalLineHeight', terminalLineHeight)
       ? terminalLineHeight
-      : DEFAULT_APPEARANCE_SETTINGS.terminalLineHeight
+      : DEFAULT_APPEARANCE_SETTINGS.terminalLineHeight,
+    terminalCursorStyle: isTerminalCursorStyle(values.terminalCursorStyle)
+      ? values.terminalCursorStyle
+      : DEFAULT_APPEARANCE_SETTINGS.terminalCursorStyle,
+    terminalCursorBlink,
+    terminalScrollbackLines: isTerminalScrollbackLines(terminalScrollbackLines)
+      ? terminalScrollbackLines
+      : DEFAULT_APPEARANCE_SETTINGS.terminalScrollbackLines
   }
 }
 
-/** Selects only the six appearance fields from a wider settings object. */
+/** Selects only the appearance fields from a wider settings object. */
 export function pickAppearanceSettings(source: AppearanceSettings): AppearanceSettings {
   return {
     themeMode: source.themeMode,
@@ -128,18 +193,24 @@ export function pickAppearanceSettings(source: AppearanceSettings): AppearanceSe
     uiFontSize: source.uiFontSize,
     terminalFontFamily: source.terminalFontFamily,
     terminalFontSize: source.terminalFontSize,
-    terminalLineHeight: source.terminalLineHeight
+    terminalLineHeight: source.terminalLineHeight,
+    terminalCursorStyle: source.terminalCursorStyle,
+    terminalCursorBlink: source.terminalCursorBlink,
+    terminalScrollbackLines: source.terminalScrollbackLines
   }
 }
 
-function sameAppearancePreferences(a: AppearanceSettings, b: AppearanceSettings): boolean {
+export function sameAppearancePreferences(a: AppearanceSettings, b: AppearanceSettings): boolean {
   return (
     a.themeMode === b.themeMode &&
     a.uiDensity === b.uiDensity &&
     a.uiFontSize === b.uiFontSize &&
     a.terminalFontFamily === b.terminalFontFamily &&
     a.terminalFontSize === b.terminalFontSize &&
-    a.terminalLineHeight === b.terminalLineHeight
+    a.terminalLineHeight === b.terminalLineHeight &&
+    a.terminalCursorStyle === b.terminalCursorStyle &&
+    a.terminalCursorBlink === b.terminalCursorBlink &&
+    a.terminalScrollbackLines === b.terminalScrollbackLines
   )
 }
 
@@ -180,7 +251,16 @@ export function normalizeAppearanceSnapshot(value: unknown): {
     terminalFontSize:
       typeof prefs.terminalFontSize === 'number' ? String(prefs.terminalFontSize) : null,
     terminalLineHeight:
-      typeof prefs.terminalLineHeight === 'number' ? String(prefs.terminalLineHeight) : null
+      typeof prefs.terminalLineHeight === 'number' ? String(prefs.terminalLineHeight) : null,
+    terminalCursorStyle:
+      typeof prefs.terminalCursorStyle === 'string' ? prefs.terminalCursorStyle : null,
+    terminalCursorBlink: typeof prefs.terminalCursorBlink === 'boolean'
+      ? String(prefs.terminalCursorBlink)
+      : null,
+    terminalScrollbackLines:
+      typeof prefs.terminalScrollbackLines === 'number'
+        ? String(prefs.terminalScrollbackLines)
+        : null
   })
   const revision =
     typeof record.revision === 'number' && Number.isInteger(record.revision) && record.revision >= 0

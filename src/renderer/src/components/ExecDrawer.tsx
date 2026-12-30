@@ -8,13 +8,15 @@ interface ExecDrawerProps {
   states: Record<string, ConnectionState>
   preferredSessionId: string | null
   onClose: () => void
+  hidden?: boolean
 }
 
 export function ExecDrawer({
   sessions,
   states,
   preferredSessionId,
-  onClose
+  onClose,
+  hidden = false
 }: ExecDrawerProps): React.JSX.Element {
   useLanguage()
   const [command, setCommand] = useState('')
@@ -73,7 +75,7 @@ export function ExecDrawer({
   const targetState = selectedId ? states[selectedId] ?? 'disconnected' : 'disconnected'
 
   return (
-    <section className="exec-drawer">
+    <section className={`exec-drawer${hidden ? ' is-dock-hidden' : ''}`}>
       <div className="drawer-header">
         <div className="drawer-title">
           <strong>{t('独立 Exec 通道')}</strong>

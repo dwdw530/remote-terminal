@@ -206,6 +206,44 @@ export const MIGRATIONS: Migration[] = [
         update.run(index, row.rowid)
       })
     }
+  },
+  {
+    version: 7,
+    up: (conn) => {
+      conn.exec(`
+        ALTER TABLE ai_runs ADD COLUMN conversation_id TEXT;
+        ALTER TABLE ai_runs ADD COLUMN user_message_id INTEGER;
+        ALTER TABLE ai_runs ADD COLUMN verification_status TEXT;
+        ALTER TABLE ai_runs ADD COLUMN stop_reason TEXT;
+        ALTER TABLE ai_runs ADD COLUMN task_summary_json TEXT;
+
+        CREATE INDEX IF NOT EXISTS idx_ai_runs_session_started
+          ON ai_runs(session_id, started_at, id);
+        CREATE INDEX IF NOT EXISTS idx_ai_runs_session_conversation
+          ON ai_runs(session_id, conversation_id);
+      `)
+    }
+  },
+  {
+    version: 8,
+    up: (conn) => {
+      conn.exec(`
+        CREATE TABLE IF NOT EXISTS sftp_bookmarks (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          remote_path TEXT NOT NULL,
+          local_path TEXT,
+          target_fingerprint TEXT NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sftp_bookmarks_session_name
+          ON sftp_bookmarks(session_id, name);
+      `)
+    }
   }
 ]
 

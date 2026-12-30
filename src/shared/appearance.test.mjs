@@ -6,6 +6,7 @@ import {
   isNewerAppearanceSnapshot,
   normalizeAppearanceSnapshot,
   parseStoredAppearanceSettings,
+  pickAppearanceSettings,
   validateAppearancePatch
 } from './appearance.ts'
 
@@ -157,12 +158,41 @@ test('normalizeAppearanceSnapshot narrows untrusted bootstrap values', () => {
       uiFontSize: 15,
       terminalFontFamily: 'Consolas',
       terminalFontSize: 16,
-      terminalLineHeight: 1.5
+      terminalLineHeight: 1.5,
+      terminalCursorStyle: 'bar',
+      terminalCursorBlink: true,
+      terminalScrollbackLines: 10000
     },
     resolvedTheme: 'light',
     revision: 7
   })
   assert.equal('language' in narrowed, false)
+
+  const withCursor = normalizeAppearanceSnapshot({
+    preferences: {
+      themeMode: 'dark',
+      terminalCursorStyle: 'block',
+      terminalCursorBlink: false,
+      terminalScrollbackLines: 2000
+    },
+    resolvedTheme: 'dark',
+    revision: 3
+  })
+  assert.equal(withCursor.preferences.terminalCursorStyle, 'block')
+  assert.equal(withCursor.preferences.terminalCursorBlink, false)
+  assert.equal(withCursor.preferences.terminalScrollbackLines, 2000)
+  const badCursor = normalizeAppearanceSnapshot({
+    preferences: {
+      terminalCursorStyle: 'beam',
+      terminalCursorBlink: 'yes',
+      terminalScrollbackLines: 1234
+    },
+    resolvedTheme: 'dark',
+    revision: 1
+  })
+  assert.equal(badCursor.preferences.terminalCursorStyle, 'bar')
+  assert.equal(badCursor.preferences.terminalCursorBlink, true)
+  assert.equal(badCursor.preferences.terminalScrollbackLines, 10000)
 
   const malformed = normalizeAppearanceSnapshot({
     preferences: { themeMode: 'neon', uiDensity: 'dense', uiFontSize: '15' },
@@ -194,6 +224,102 @@ test('out-of-order snapshots never overwrite a newer revision', () => {
   assert.equal(
     isNewerAppearanceSnapshot(newer, { ...newer, resolvedTheme: 'dark' }),
     true
+  )
+  // Cursor-only and scrollback-only preference changes are visible at the same revision.
+  assert.equal(
+    isNewerAppearanceSnapshot(newer, {
+      ...newer,
+      preferences: { ...newer.preferences, terminalCursorStyle: 'block' }
+    }),
+    true
+  )
+  assert.equal(
+    isNewerAppearanceSnapshot(newer, {
+      ...newer,
+      preferences: { ...newer.preferences, terminalCursorBlink: false }
+    }),
+    true
+  )
+  assert.equal(
+    isNewerAppearanceSnapshot(newer, {
+      ...newer,
+      preferences: { ...newer.preferences, terminalScrollbackLines: 2000 }
+    }),
+    true
+  )
+})
+
+test('cursor and scrollback preferences validate enums, booleans and documented tiers', () => {
+  assert.deepEqual(validateAppearancePatch({ terminalCursorStyle: 'block' }), {
+    terminalCursorStyle: 'block'
+  })
+  assert.deepEqual(validateAppearancePatch({ terminalCursorStyle: 'underline' }), {
+    terminalCursorStyle: 'underline'
+  })
+  for (const value of [null, true, 0, {}, [], '', 'Block', 'beam', 'bar; width: 2px']) {
+    assert.throws(
+      () => validateAppearancePatch({ terminalCursorStyle: value }),
+      /无效的终端光标形状设置/
+    )
+  }
+  for (const value of [true, false]) {
+    assert.deepEqual(validateAppearancePatch({ terminalCursorBlink: value }), {
+      terminalCursorBlink: value
+    })
+  }
+  for (const value of [null, 'true', 1, 0, {}, []]) {
+    assert.throws(
+      () => validateAppearancePatch({ terminalCursorBlink: value }),
+      /无效的终端光标闪烁设置/
+    )
+  }
+  for (const value of [2000, 5000, 10000, 20000]) {
+    assert.deepEqual(validateAppearancePatch({ terminalScrollbackLines: value }), {
+      terminalScrollbackLines: value
+    })
+  }
+  for (const value of [null, '2000', 0, 1000, 10001, 40000, 2000.5, NaN, Infinity]) {
+    assert.throws(
+      () => validateAppearancePatch({ terminalScrollbackLines: value }),
+      /终端回滚行数只能选择/
+    )
+  }
+  // A valid cursor does not rescue an invalid scrollback tier in the same patch.
+  assert.throws(
+    () => validateAppearancePatch({ terminalCursorStyle: 'block', terminalScrollbackLines: 1234 }),
+    /终端回滚行数只能选择/
+  )
+})
+
+test('old stored profiles default the cursor group while keeping valid preferences', () => {
+  const settings = parseStoredAppearanceSettings({
+    terminalFontFamily: 'Consolas',
+    terminalFontSize: '14.5',
+    terminalLineHeight: '1.4'
+  })
+  assert.equal(settings.terminalCursorStyle, 'bar')
+  assert.equal(settings.terminalCursorBlink, true)
+  assert.equal(settings.terminalScrollbackLines, 10000)
+  const kept = parseStoredAppearanceSettings({
+    terminalCursorStyle: 'underline',
+    terminalCursorBlink: 'false',
+    terminalScrollbackLines: '20000'
+  })
+  assert.equal(kept.terminalCursorStyle, 'underline')
+  assert.equal(kept.terminalCursorBlink, false)
+  assert.equal(kept.terminalScrollbackLines, 20000)
+  // Individually damaged cursor fields fall back alone.
+  const damaged = parseStoredAppearanceSettings({
+    terminalCursorStyle: 'beam',
+    terminalCursorBlink: 'maybe',
+    terminalScrollbackLines: '1234'
+  })
+  assert.equal(damaged.terminalCursorStyle, 'bar')
+  assert.equal(damaged.terminalCursorBlink, true)
+  assert.equal(damaged.terminalScrollbackLines, 10000)
+  assert.deepEqual(
+    pickAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, terminalCursorStyle: 'block' }),
+    { ...DEFAULT_APPEARANCE_SETTINGS, terminalCursorStyle: 'block' }
   )
 })
 

@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
+  AiContextCaptureInput,
   AppSettings,
+  ExitDialogAction,
+  ExitDialogRequest,
   AppearanceStateSnapshot,
   ConnectionState,
   HostkeyRequest,
@@ -88,11 +91,22 @@ import { SessionModal } from './components/SessionModal'
 import { SessionSidebar } from './components/SessionSidebar'
 import { ExecDrawer } from './components/ExecDrawer'
 import { SftpPanel } from './components/SftpPanel'
+import { SftpBookmarksPanel } from './components/SftpBookmarksPanel'
 import { MonitorPanel } from './components/MonitorPanel'
 import { AgentPanel } from './components/AgentPanel'
 import { PanelResizer } from './components/PanelResizer'
 import { EfficiencyPanel } from './components/EfficiencyPanel'
 import { PortForwardPanel } from './components/PortForwardPanel'
+import { Icon } from './components/Icons'
+import {
+  anyDockOpen,
+  terminalMinHeightForViewport,
+  toggleDockTool as toggleDockToolState,
+  type DockOpenState,
+  type DockToolId,
+  type TransferSummary
+} from './workspace/dockLayout'
+import { resolveWorkspaceSelection } from './workspace/sessionSelection'
 import { SessionTransferModal } from './components/SessionTransferModal'
 import { McpSettingsSection } from './components/McpSettingsSection'
 import { AppearanceSettingsSection } from './components/AppearanceSettingsSection'
@@ -102,6 +116,7 @@ import {
   type SyncInputState
 } from '@shared/syncInput'
 import { SendPreviewModal, type SendPreviewState } from './components/SendPreviewModal'
+import { ExitDialogModal } from './components/ExitDialogModal'
 import {
   CloseConfirmModal,
   type CloseConfirmTarget,
@@ -271,6 +286,7 @@ export default function App(): React.JSX.Element {
   const [settingsReady, setSettingsReady] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<'general' | 'appearance' | 'mcp'>('general')
+  const [settingsFocusTerminalPrefs, setSettingsFocusTerminalPrefs] = useState(false)
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
   const [updateState, setUpdateState] = useState<UpdateStateSnapshot | null>(null)
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null)
@@ -279,6 +295,9 @@ export default function App(): React.JSX.Element {
     guard: UpdateInstallGuard
     dirtyEditor: boolean
   } | null>(null)
+  const [exitDialog, setExitDialog] = useState<ExitDialogRequest | null>(null)
+  const exitDialogRef = useRef<ExitDialogRequest | null>(null)
+  exitDialogRef.current = exitDialog
   const [states, setStates] = useState<Record<string, ConnectionState>>({})
   const [remoteCwdBySession, setRemoteCwdBySession] = useState<Record<string, string>>({})
   const [negotiatedBySession, setNegotiatedBySession] = useState<Record<string, NegotiatedInfo>>({})
@@ -296,6 +315,8 @@ export default function App(): React.JSX.Element {
     tabId: string
     action: 'sftp' | 'monitor'
   } | null>(null)
+  /** Sidebar "管理目录书签": offline local bookmark management, never connects or expands SFTP. */
+  const [bookmarkManagerSession, setBookmarkManagerSession] = useState<SessionRecord | null>(null)
   const [panelTarget, setPanelTarget] = useState<{
     sftp?: { id: string; path?: string } | null
     monitor?: { id: string } | null
@@ -338,6 +359,16 @@ export default function App(): React.JSX.Element {
   const [portForwardOpen, setPortForwardOpen] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
   const [portForwardCount, setPortForwardCount] = useState(0)
+  const [dockCollapsed, setDockCollapsed] = useState(false)
+  const [dockMaximized, setDockMaximized] = useState(false)
+  const dockCollapsedRef = useRef(dockCollapsed)
+  dockCollapsedRef.current = dockCollapsed
+  const [transferSummary, setTransferSummary] = useState<TransferSummary>({ active: 0, failed: 0 })
+  const [queueOpenRequest, setQueueOpenRequest] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight)
+  const [everOpenedTools, setEverOpenedTools] = useState<Record<string, boolean>>({ sftp: true })
+  const [everOpenedAgent, setEverOpenedAgent] = useState(false)
+  const settingsReturnFocusRef = useRef<HTMLElement | null>(null)
   const [syncState, setSyncState] = useState<SyncInputState>({
     enabled: false,
     mode: 'tab',
@@ -365,7 +396,14 @@ export default function App(): React.JSX.Element {
     id: number
     sessionId: string
     text: string
+    attachment?: AiContextCaptureInput
   } | null>(null)
+  const [attachmentRequest, setAttachmentRequest] = useState<{
+    id: number
+    sessionId: string
+    input: AiContextCaptureInput
+  } | null>(null)
+  const draftRequestSeqRef = useRef(0)
 
   const [tabs, setTabs] = useState<WorkspaceTab[]>([])
   const [activeTabId, setActiveTabId] = useState<string | null>(null)
@@ -401,6 +439,47 @@ export default function App(): React.JSX.Element {
       setNotice(null)
     }, 5000)
   }, [])
+
+  const openSettings = useCallback(
+    (
+      tab: 'general' | 'appearance' | 'mcp' = 'general',
+      focusTerminalPreferences = false
+    ): void => {
+      const active = document.activeElement
+      if (active instanceof HTMLElement) settingsReturnFocusRef.current = active
+      setSettingsTab(tab)
+      setSettingsFocusTerminalPrefs(focusTerminalPreferences)
+      setSettingsOpen(true)
+    },
+    []
+  )
+
+  const closeSettings = useCallback((): void => {
+    setSettingsOpen(false)
+    setSettingsFocusTerminalPrefs(false)
+    const previous = settingsReturnFocusRef.current
+    settingsReturnFocusRef.current = null
+    requestAnimationFrame(() => {
+      if (previous && previous.isConnected) previous.focus({ preventScroll: true })
+    })
+  }, [])
+
+  const handleExitDialogRespond = useCallback(
+    async (action: ExitDialogAction, remember?: boolean): Promise<void> => {
+      const request = exitDialogRef.current
+      if (!request) return
+      // Clear locally first so a follow-up prompt (e.g. exit risk after close choice) can render.
+      exitDialogRef.current = null
+      setExitDialog(null)
+      const res = await window.remoteApi.app.respondExitDialog({
+        requestId: request.requestId,
+        action,
+        ...(remember !== undefined ? { remember } : {})
+      })
+      if (!res.ok) showNotice(res.error, 'error')
+    },
+    [showNotice]
+  )
 
   const fontSyncRef = useRef<TerminalFontSizeCoordinator | null>(null)
   const writeTerminalFontSize = useCallback(
@@ -527,14 +606,23 @@ export default function App(): React.JSX.Element {
       setPortForwardCount(count)
     })
 
+    const offExitDialog = window.remoteApi.app.onExitDialog((request) => {
+      setExitDialog(request)
+    })
     const offState = window.remoteApi.ssh.onState((event: SshStateEvent) => {
       setStates((prev) => ({ ...prev, [event.sessionId]: event.state }))
       if (event.negotiated) {
         const info = event.negotiated
         setNegotiatedBySession((prev) => ({ ...prev, [event.sessionId]: info }))
       }
-      if (event.state === 'disconnected' && event.message) {
-        showNotice(event.message, 'error')
+      if (event.state === 'disconnected') {
+        setRemoteCwdBySession((prev) => {
+          if (!(event.sessionId in prev)) return prev
+          const next = { ...prev }
+          delete next[event.sessionId]
+          return next
+        })
+        if (event.message) showNotice(event.message, 'error')
       }
     })
     const offHostkey = window.remoteApi.ssh.onHostkey((request) => {
@@ -561,10 +649,9 @@ export default function App(): React.JSX.Element {
         setModalGroupId(null)
         setModalOpen(true)
       } else if (action === 'settings') {
-        setSettingsTab('general')
-        setSettingsOpen(true)
+        openSettings('general')
       } else if (action === 'check-updates') {
-        setSettingsOpen(true)
+        openSettings('general')
         void runUpdateCheck()
       } else if (action === 'quick-find') {
         if (!sendPreviewRef.current && !closeConfirmRef.current) setQuickFindOpen(true)
@@ -574,6 +661,7 @@ export default function App(): React.JSX.Element {
     })
 
     return () => {
+      offExitDialog()
       offState()
       offHostkey()
       offCwd()
@@ -585,7 +673,7 @@ export default function App(): React.JSX.Element {
       offMcpStatus()
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current)
     }
-  }, [refreshSessions, refreshGroups, showNotice, runUpdateCheck])
+  }, [refreshSessions, refreshGroups, showNotice, runUpdateCheck, openSettings])
 
   // The appearance snapshot is the only writer of theme, density, UI font size
   // and terminal appearance; settings changes reach it through the main process.
@@ -769,6 +857,10 @@ export default function App(): React.JSX.Element {
   )
 
   const activePaneMeta = activeTab ? panes[activeTab.activePaneId] ?? null : null
+  const workspaceSelection = useMemo(
+    () => resolveWorkspaceSelection({ tabs, activeTabId, panes }),
+    [tabs, activeTabId, panes]
+  )
   const activePaneSnap = activeTab ? paneSnapshots[activeTab.activePaneId] ?? null : null
   // A restored pane that is still pending must not be treated as a live connection.
   const pendingConnectSessionIds = useMemo(() => {
@@ -825,6 +917,22 @@ export default function App(): React.JSX.Element {
     }
     return ids
   }, [paneSnapshots])
+
+  // Panes that own a real xterm instance (pending placeholders are excluded)
+  // and how many of them still use a different scrollback cap than the default
+  // for new terminals.
+  const { openTerminalCount, scrollbackDiffCount } = useMemo(() => {
+    let open = 0
+    let diff = 0
+    const target = appearance.preferences.terminalScrollbackLines
+    for (const paneId of Object.keys(panes)) {
+      if (paneId in pendingConnectPaneIds) continue
+      open += 1
+      const cap = paneSnapshots[paneId]?.scrollbackLines
+      if (typeof cap === 'number' && cap !== target) diff += 1
+    }
+    return { openTerminalCount: open, scrollbackDiffCount: diff }
+  }, [panes, paneSnapshots, pendingConnectPaneIds, appearance.preferences.terminalScrollbackLines])
 
   const syncTargets = useMemo(
     () => resolveSyncTargets(syncState, activeTabPaneIds, connectedPaneIds),
@@ -1615,6 +1723,7 @@ export default function App(): React.JSX.Element {
     setPanelTarget((prev) => ({ ...prev, [panel]: { id: sessionId } }))
     setEfficiencyOpen(false)
     setPortForwardOpen(false)
+    setDockCollapsed(false)
     if (panel === 'sftp') setSftpOpen(true)
     else setMonitorOpen(true)
   }, [])
@@ -1633,6 +1742,7 @@ export default function App(): React.JSX.Element {
       if (action === 'port-forward') {
         const target = { id: session.id, key: nextId('forward') }
         setPanelTarget((prev) => ({ ...prev, portForward: target }))
+        setDockCollapsed(false)
         setEfficiencyOpen(false)
         setSftpOpen(false)
         setMonitorOpen(false)
@@ -1779,6 +1889,117 @@ export default function App(): React.JSX.Element {
     []
   )
 
+  // Unified bottom tool area: preserves parallel visibility for SFTP /
+  // monitor / Exec and the existing exclusivity of efficiency tools and
+  // port forwarding, while collapse/maximize keep every panel mounted.
+  const dockOpenState = useMemo<DockOpenState>(
+    () => ({
+      sftp: sftpOpen,
+      monitor: monitorOpen,
+      exec: execDrawerOpen,
+      efficiency: efficiencyOpen,
+      portforward: portForwardOpen
+    }),
+    [sftpOpen, monitorOpen, execDrawerOpen, efficiencyOpen, portForwardOpen]
+  )
+  const dockOpenRef = useRef(dockOpenState)
+  dockOpenRef.current = dockOpenState
+  const dockVisible = !dockCollapsed
+  const sftpVisible = sftpOpen && dockVisible
+  const monitorVisible = monitorOpen && dockVisible
+  const execVisible = execDrawerOpen && dockVisible
+  const efficiencyVisible = efficiencyOpen && dockVisible
+  const portForwardVisible = portForwardOpen && dockVisible
+  const anyDockVisible = dockVisible && anyDockOpen(dockOpenState)
+  const dockMaximizeActive = dockMaximized && anyDockVisible
+
+  const applyDockState = useCallback(
+    (next: DockOpenState, options?: { expand?: boolean }): void => {
+      setSftpOpen(next.sftp)
+      setMonitorOpen(next.monitor)
+      setExecDrawerOpen(next.exec)
+      setEfficiencyOpen(next.efficiency)
+      setPortForwardOpen(next.portforward)
+      if (options?.expand && anyDockOpen(next)) setDockCollapsed(false)
+    },
+    []
+  )
+
+  const clickDockTool = useCallback(
+    (tool: DockToolId): void => {
+      const current = dockOpenRef.current
+      if (tool !== 'exec') setPendingAction(null)
+      const applyPanelTargetReset = (next: DockOpenState): void => {
+        if (!next[tool]) return
+        if (tool === 'sftp') setPanelTarget((prev) => ({ ...prev, sftp: null }))
+        else if (tool === 'monitor') setPanelTarget((prev) => ({ ...prev, monitor: null }))
+        else if (tool === 'portforward') setPanelTarget((prev) => ({ ...prev, portForward: null }))
+      }
+      if (dockCollapsedRef.current) {
+        setDockCollapsed(false)
+        if (!current[tool]) {
+          const next = toggleDockToolState(current, tool)
+          applyPanelTargetReset(next)
+          applyDockState(next, { expand: true })
+        }
+        return
+      }
+      const next = toggleDockToolState(current, tool)
+      applyPanelTargetReset(next)
+      applyDockState(next, { expand: true })
+    },
+    [applyDockState]
+  )
+
+  const openTransfers = useCallback((): void => {
+    const current = dockOpenRef.current
+    setPendingAction(null)
+    setPanelTarget((prev) => ({ ...prev, sftp: null }))
+    applyDockState(
+      { ...current, sftp: true, efficiency: false, portforward: false },
+      { expand: true }
+    )
+    setQueueOpenRequest((n) => n + 1)
+  }, [applyDockState])
+
+  const toggleDockCollapsed = useCallback((): void => setDockCollapsed((v) => !v), [])
+  const toggleDockMaximized = useCallback((): void => {
+    setDockCollapsed(false)
+    setDockMaximized((v) => !v)
+  }, [])
+
+  const handleTransferSummary = useCallback((summary: TransferSummary): void => {
+    setTransferSummary((prev) =>
+      prev.active === summary.active && prev.failed === summary.failed ? prev : summary
+    )
+  }, [])
+
+  // Keep a panel mounted after its first open so switching/collapsing preserves state.
+  useEffect(() => {
+    setEverOpenedTools((prev) => {
+      const pairs: Array<[string, boolean]> = [
+        ['sftp', sftpOpen],
+        ['monitor', monitorOpen],
+        ['exec', execDrawerOpen],
+        ['efficiency', efficiencyOpen],
+        ['portforward', portForwardOpen]
+      ]
+      let changed = false
+      const next = { ...prev }
+      for (const [key, open] of pairs) {
+        if (open && !next[key]) {
+          next[key] = true
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [sftpOpen, monitorOpen, execDrawerOpen, efficiencyOpen, portForwardOpen])
+
+  useEffect(() => {
+    if (agentOpen) setEverOpenedAgent(true)
+  }, [agentOpen])
+
   const queuePanelPrefs = useCallback((next: PanelWidthPrefs, immediate: boolean): void => {
     panelPrefsRef.current = next
     setPanelPrefs(next)
@@ -1874,6 +2095,7 @@ export default function App(): React.JSX.Element {
       })
       panelDisplayedRef.current = nextDisplayed
       setPanelViewportWidth(nextViewport)
+      setViewportHeight(window.innerHeight)
       setPanelDisplayed(nextDisplayed)
     }
     window.addEventListener('resize', handleResize)
@@ -1920,8 +2142,8 @@ export default function App(): React.JSX.Element {
       let otherHeight = 0
       for (const child of Array.from(column.children)) {
         if (child.classList.contains('stage')) continue
-        if (child.classList.contains('sftp-drawer')) continue
-        if (child.classList.contains('panel-resizer-sftp')) continue
+        // The dock scrolls internally; its drawers never squeeze the terminal.
+        if (child.classList.contains('dock-panels')) continue
         otherHeight += child.getBoundingClientRect().height
       }
       setSftpLayout((prev) =>
@@ -1936,7 +2158,7 @@ export default function App(): React.JSX.Element {
     const observed = new Set<Element>()
     const syncObserved = (): void => {
       for (const child of Array.from(column.children)) {
-        if (child.classList.contains('stage') || child.classList.contains('sftp-drawer')) continue
+        if (child.classList.contains('stage') || child.classList.contains('dock-panels')) continue
         if (!observed.has(child)) {
           observed.add(child)
           resizeObserver.observe(child)
@@ -1973,13 +2195,18 @@ export default function App(): React.JSX.Element {
     []
   )
 
+  const minTerminalHeight = terminalMinHeightForViewport(viewportHeight)
+  const sftpLayoutWithMin = useMemo<SftpLayoutInput>(
+    () => ({ ...sftpLayout, minTerminalHeight }),
+    [sftpLayout, minTerminalHeight]
+  )
   const sftpHeight = resolveSftpDrawerHeight({
-    ...sftpLayout,
+    ...sftpLayoutWithMin,
     preferred: sftpDragPreview ?? sftpPref
   })
   const sftpHeightRef = useRef(sftpHeight)
   sftpHeightRef.current = sftpHeight
-  const sftpResizeLimits = sftpDrawerLimits(sftpLayout)
+  const sftpResizeLimits = sftpDrawerLimits(sftpLayoutWithMin)
   // No handle when other drawers leave no room to resize into.
   const sftpResizable = sftpResizeLimits.max > sftpResizeLimits.min
 
@@ -2003,11 +2230,11 @@ export default function App(): React.JSX.Element {
     (key: 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown'): void => {
       if (key !== 'ArrowUp' && key !== 'ArrowDown') return
       const current = sftpHeightRef.current
-      const next = nextSftpHeightForKey(current, key, sftpLayout)
+      const next = nextSftpHeightForKey(current, key, sftpLayoutWithMin)
       if (next === null || next === current) return
       queueSftpPref(next, false)
     },
-    [queueSftpPref, sftpLayout]
+    [queueSftpPref, sftpLayoutWithMin]
   )
 
   const resetSftpHeight = useCallback((): void => {
@@ -2016,14 +2243,49 @@ export default function App(): React.JSX.Element {
     queueSftpPref(SFTP_HEIGHT_DEFAULT, true)
   }, [queueSftpPref])
 
-  const handleAiDiagnose = useCallback(
-    (sessionId: string, selectedText: string | null) => {
-      const selected = (selectedText ?? '').trim()
-      const text = selected
-        ? `${t('请分析以下终端输出内容，定位报错原因并给出排查建议：')}\n\n\`\`\`\n${selected.slice(0, 8000)}\n\`\`\``
-        : t('请读取当前终端最近输出并分析报错与原因')
+  const requestAttachment = useCallback(
+    (sessionId: string, input: AiContextCaptureInput) => {
       applyPanelsOpen(sidebarOpenRef.current, true)
-      setDraftPrompt({ id: Date.now(), sessionId, text })
+      draftRequestSeqRef.current += 1
+      setAttachmentRequest({ id: draftRequestSeqRef.current, sessionId, input })
+    },
+    [applyPanelsOpen]
+  )
+
+  const handleAttachMonitorSnapshot = useCallback(
+    (sessionId: string) => {
+      requestAttachment(sessionId, { kind: 'monitor_snapshot' })
+    },
+    [requestAttachment]
+  )
+
+  const handleAttachFileSnippet = useCallback(
+    (sessionId: string, path: string, startLine?: number, endLine?: number) => {
+      requestAttachment(sessionId, { kind: 'file_snippet', path, startLine, endLine })
+    },
+    [requestAttachment]
+  )
+
+  const handleAiDiagnose = useCallback(
+    (sessionId: string, selectedText: string | null, terminalId?: string | null) => {
+      const selected = (selectedText ?? '').trim()
+      const attachable =
+        selected.length > 0 && typeof terminalId === 'string' && terminalId.trim().length > 0
+      const text = attachable
+        ? t('请分析以下已附加的终端选中内容，定位报错原因并给出排查建议：')
+        : selected
+          ? `${t('请分析以下终端输出内容，定位报错原因并给出排查建议：')}\n\n\`\`\`\n${selected.slice(0, 8000)}\n\`\`\``
+          : t('请读取当前终端最近输出并分析报错与原因')
+      applyPanelsOpen(sidebarOpenRef.current, true)
+      draftRequestSeqRef.current += 1
+      setDraftPrompt({
+        id: draftRequestSeqRef.current,
+        sessionId,
+        text,
+        attachment: attachable
+          ? { kind: 'terminal_selection', terminalId: terminalId!, text: selected }
+          : undefined
+      })
     },
     [applyPanelsOpen]
   )
@@ -2039,12 +2301,22 @@ export default function App(): React.JSX.Element {
 
   const handleDeleteSession = useCallback(
     async (session: SessionRecord) => {
+      let bookmarkNote = ''
+      if (session.type === 'ssh') {
+        const countRes = await window.remoteApi.bookmarks.count(session.id)
+        if (countRes.ok && countRes.data > 0) {
+          bookmarkNote = `\n${t('将同时删除该会话的 {count} 条本机目录书签（远端目录和文件保留）。', {
+            count: countRes.data
+          })}`
+        }
+      }
       const message = t(
-        '确认删除会话“{name}”？\n协议：{protocol}\n地址：{address}',
+        '确认删除会话“{name}”？\n协议：{protocol}\n地址：{address}{bookmarks}',
         {
           name: session.name,
           protocol: session.type.toUpperCase(),
-          address: `${session.host}:${session.port}`
+          address: `${session.host}:${session.port}`,
+          bookmarks: bookmarkNote
         }
       )
       if (!window.confirm(message)) return
@@ -2054,6 +2326,7 @@ export default function App(): React.JSX.Element {
         return
       }
       showNotice(t('已删除会话：{name}', { name: session.name }))
+      setBookmarkManagerSession((prev) => (prev?.id === session.id ? null : prev))
       await refreshSessions()
     },
     [refreshSessions, showNotice]
@@ -2268,7 +2541,8 @@ export default function App(): React.JSX.Element {
           if (activePaneMeta) {
             handleAiDiagnose(
               activePaneMeta.sessionId,
-              terminalRegistry.get(activePaneMeta.paneId)?.term.getSelection() || null
+              terminalRegistry.get(activePaneMeta.paneId)?.term.getSelection() || null,
+              paneSnapshots[activePaneMeta.paneId]?.terminalId ?? null
             )
           }
           break
@@ -2299,14 +2573,14 @@ export default function App(): React.JSX.Element {
           openNewSession(null)
           break
         case 'settings':
-          setSettingsTab('general')
-          setSettingsOpen(true)
+          openSettings('general')
           break
         case 'sync-input':
           setSyncPopoverOpen(true)
           break
         case 'quick-commands':
           setPendingAction(null)
+          setDockCollapsed(false)
           setEfficiencyOpen(true)
           setSftpOpen(false)
           setMonitorOpen(false)
@@ -2315,6 +2589,7 @@ export default function App(): React.JSX.Element {
           break
         case 'sftp':
           setPendingAction(null)
+          setDockCollapsed(false)
           setPanelTarget((prev) => ({ ...prev, sftp: null }))
           setSftpOpen(true)
           setEfficiencyOpen(false)
@@ -2322,6 +2597,7 @@ export default function App(): React.JSX.Element {
           break
         case 'monitor':
           setPendingAction(null)
+          setDockCollapsed(false)
           setPanelTarget((prev) => ({ ...prev, monitor: null }))
           setMonitorOpen(true)
           setEfficiencyOpen(false)
@@ -2329,6 +2605,7 @@ export default function App(): React.JSX.Element {
           break
         case 'port-forward':
           setPendingAction(null)
+          setDockCollapsed(false)
           setPanelTarget((prev) => ({ ...prev, portForward: null }))
           setPortForwardOpen(true)
           setEfficiencyOpen(false)
@@ -2341,6 +2618,7 @@ export default function App(): React.JSX.Element {
           applyPanelsOpen(sidebarOpen, true)
           break
         case 'exec':
+          setDockCollapsed(false)
           setExecDrawerOpen(true)
           setEfficiencyOpen(false)
           setPortForwardOpen(false)
@@ -2358,6 +2636,7 @@ export default function App(): React.JSX.Element {
       handlePasteClipboard,
       handleSplitPane,
       openNewSession,
+      openSettings,
       requestClosePane,
       showNotice,
       sidebarOpen,
@@ -2402,6 +2681,7 @@ export default function App(): React.JSX.Element {
       const guard = res.data
       if (guard.dirtyRemoteEditor) {
         setPendingAction(null)
+        setDockCollapsed(false)
         setSftpOpen(true)
         setEfficiencyOpen(false)
         setPortForwardOpen(false)
@@ -2413,6 +2693,7 @@ export default function App(): React.JSX.Element {
         return
       }
       if (guard.activeExecCount > 0) {
+        setDockCollapsed(false)
         setExecDrawerOpen(true)
         setEfficiencyOpen(false)
         setPortForwardOpen(false)
@@ -2420,6 +2701,7 @@ export default function App(): React.JSX.Element {
       }
       if (guard.activePortForwardCount > 0) {
         setPendingAction(null)
+        setDockCollapsed(false)
         setPanelTarget((prev) => ({ ...prev, portForward: null }))
         setPortForwardOpen(true)
         setEfficiencyOpen(false)
@@ -2430,6 +2712,7 @@ export default function App(): React.JSX.Element {
       }
       if (guard.activeSftpTransferCount > 0) {
         setPendingAction(null)
+        setDockCollapsed(false)
         setSftpOpen(true)
         setEfficiencyOpen(false)
         setPortForwardOpen(false)
@@ -2441,6 +2724,7 @@ export default function App(): React.JSX.Element {
 
   const openSftpForAgentPath = useCallback((sessionId: string, filePath: string): void => {
     setPanelTarget((prev) => ({ ...prev, sftp: { id: sessionId, path: filePath } }))
+    setDockCollapsed(false)
     setSftpOpen(true)
     setEfficiencyOpen(false)
     setPortForwardOpen(false)
@@ -2633,7 +2917,7 @@ export default function App(): React.JSX.Element {
             groups={groups}
             groupsLoaded={groupsLoaded}
             states={states}
-            activeSessionId={activePaneMeta?.sessionId ?? null}
+            activeSessionId={workspaceSelection.activeSessionId}
             onOpenSession={(session) => void openSession(session)}
             onEditSession={openEditSession}
             onCopySessionConfig={openCopySessionConfig}
@@ -2643,6 +2927,7 @@ export default function App(): React.JSX.Element {
             onDisconnectSession={(session) => void handleDisconnectSession(session.id)}
             onOpenSplit={handleOpenSessionSplit}
             onCrossHostAction={handleCrossHostAction}
+            onManageBookmarks={(session) => setBookmarkManagerSession(session)}
             onMoveSession={handleMoveSession}
             onSaveGroup={handleSaveGroup}
             onDeleteGroup={handleDeleteGroup}
@@ -2667,7 +2952,7 @@ export default function App(): React.JSX.Element {
         </>
       )}
 
-      <div className="workspace-col" ref={workspaceColRef}>
+      <div className={`workspace-col${dockMaximizeActive ? ' is-dock-maximized' : ''}`} ref={workspaceColRef}>
         <header className="tab-bar">
           <button
             type="button"
@@ -2830,70 +3115,6 @@ export default function App(): React.JSX.Element {
             </div>
             <button
               type="button"
-              className={`toolbar-btn ${efficiencyOpen ? 'active' : ''}`}
-              onClick={() => {
-                setPendingAction(null)
-                setEfficiencyOpen((v) => !v)
-                setSftpOpen(false)
-                setMonitorOpen(false)
-                setPortForwardOpen(false)
-                setExecDrawerOpen(false)
-              }}
-              title={t('快捷命令与命令历史')}
-            >
-              {t('快捷命令')}
-            </button>
-            <button
-              type="button"
-              className={`toolbar-btn ${sftpOpen ? 'active' : ''}`}
-              onClick={() => {
-                const next = !sftpOpen
-                setPendingAction(null)
-                if (next) setPanelTarget((prev) => ({ ...prev, sftp: null }))
-                setSftpOpen(next)
-                setEfficiencyOpen(false)
-                setPortForwardOpen(false)
-              }}
-              title={t('SFTP 文件浏览与上传下载')}
-            >
-              {t('文件')}
-            </button>
-            <button
-              type="button"
-              className={`toolbar-btn ${monitorOpen ? 'active' : ''}`}
-              onClick={() => {
-                const next = !monitorOpen
-                setPendingAction(null)
-                if (next) setPanelTarget((prev) => ({ ...prev, monitor: null }))
-                setMonitorOpen(next)
-                setEfficiencyOpen(false)
-                setPortForwardOpen(false)
-              }}
-              title={t('服务器实时监控（CPU/内存/磁盘/网络与进程）')}
-            >
-              {t('监控')}
-            </button>
-            <button
-              type="button"
-              className={`toolbar-btn ${portForwardOpen ? 'active' : ''}`}
-              onClick={() => {
-                const next = !portForwardOpen
-                setPendingAction(null)
-                if (next) setPanelTarget((prev) => ({ ...prev, portForward: null }))
-                setPortForwardOpen(next)
-                setEfficiencyOpen(false)
-                setSftpOpen(false)
-                setMonitorOpen(false)
-                setExecDrawerOpen(false)
-              }}
-              title={t('端口转发（本地/远程/动态 SOCKS5）')}
-            >
-              {portForwardCount > 0
-                ? t('转发 ({count})', { count: portForwardCount })
-                : t('端口转发')}
-            </button>
-            <button
-              type="button"
               className={`toolbar-btn ${agentOpen ? 'active' : ''}`}
               onClick={() => {
                 setDraftPrompt(null)
@@ -2902,18 +3123,6 @@ export default function App(): React.JSX.Element {
               title={t('AI Agent 运维助手')}
             >
               {t('Agent')}
-            </button>
-            <button
-              type="button"
-              className={`toolbar-btn ${execDrawerOpen ? 'active' : ''}`}
-              onClick={() => {
-                setExecDrawerOpen((v) => !v)
-                setEfficiencyOpen(false)
-                setPortForwardOpen(false)
-              }}
-              title={t('独立 Exec 通道（非交互命令执行与取消）')}
-            >
-              {t('Exec 通道')}
             </button>
             <button
               type="button"
@@ -2935,8 +3144,8 @@ export default function App(): React.JSX.Element {
               type="button"
               className={`toolbar-btn ${settingsOpen ? 'active' : ''}`}
               onClick={() => {
-                if (!settingsOpen) setSettingsTab('general')
-                setSettingsOpen((v) => !v)
+                if (settingsOpen) closeSettings()
+                else openSettings('general')
               }}
               title={t('设置')}
             >
@@ -3200,11 +3409,19 @@ export default function App(): React.JSX.Element {
                           onClose={() => requestClosePane(tab.tabId, paneId)}
                           onSnapshot={handlePaneSnapshot}
                           onNotice={(text) => showNotice(text, 'info')}
-                          onAiDiagnose={(selected) => handleAiDiagnose(meta.sessionId, selected)}
+                          onAiDiagnose={(selected) =>
+                            handleAiDiagnose(
+                              meta.sessionId,
+                              selected,
+                              paneSnapshots[paneId]?.terminalId ?? null
+                            )
+                          }
                           onAdjustTerminalFontSize={handleTerminalFontWheel}
                           onPasteClipboard={handlePasteClipboard}
                           onPasteText={handlePasteText}
                           onQuickFind={openQuickFind}
+                          onOpenTerminalSettings={() => openSettings('appearance', true)}
+                          newTerminalScrollback={appearance.preferences.terminalScrollbackLines}
                           isSyncTarget={syncTargets.includes(paneId)}
                         />
                       )
@@ -3216,55 +3433,180 @@ export default function App(): React.JSX.Element {
           )}
         </main>
 
-        {sftpOpen && (
-          <>
-            {sftpResizable && (
-              <PanelResizer
-                side="sftp"
-                value={sftpHeight}
-                min={sftpResizeLimits.min}
-                max={sftpResizeLimits.max}
-                onPreview={previewSftpHeight}
-                onCommit={commitSftpHeight}
-                onCancel={cancelSftpHeight}
-                onStep={stepSftpHeight}
-                onReset={resetSftpHeight}
-              />
+        <nav className="utility-bar" aria-label={t('会话工具')}>
+          <div className="utility-tabs">
+            <button
+              type="button"
+              className={`utility-tab ${sftpOpen ? 'active' : ''}${sftpVisible ? ' is-visible' : ''}`}
+              aria-pressed={sftpOpen}
+              onClick={() => clickDockTool('sftp')}
+              title={t('SFTP 文件浏览与上传下载')}
+              data-testid="utility-files"
+            >
+              <Icon name="folder" />
+              <span>{t('文件')}</span>
+            </button>
+            <button
+              type="button"
+              className={`utility-tab ${monitorOpen ? 'active' : ''}${monitorVisible ? ' is-visible' : ''}`}
+              aria-pressed={monitorOpen}
+              onClick={() => clickDockTool('monitor')}
+              title={t('服务器实时监控（CPU/内存/磁盘/网络与进程）')}
+              data-testid="utility-monitor"
+            >
+              <Icon name="monitor" />
+              <span>{t('监控')}</span>
+            </button>
+            <button
+              type="button"
+              className={`utility-tab ${execDrawerOpen ? 'active' : ''}${execVisible ? ' is-visible' : ''}`}
+              aria-pressed={execDrawerOpen}
+              onClick={() => clickDockTool('exec')}
+              title={t('独立 Exec 通道（非交互命令执行与取消）')}
+              data-testid="utility-exec"
+            >
+              <Icon name="terminal" />
+              <span>{t('命令')}</span>
+            </button>
+            <button
+              type="button"
+              className={`utility-tab ${sftpOpen ? 'active' : ''}${sftpVisible ? ' is-visible' : ''}`}
+              aria-pressed={sftpOpen}
+              onClick={openTransfers}
+              title={t('传输队列与后台传输')}
+              data-testid="utility-transfers"
+            >
+              <Icon name="upload" />
+              <span>{t('传输')}</span>
+              {transferSummary.active > 0 && (
+                <span
+                  className="utility-count"
+                  title={t('{count} 个传输进行中', { count: transferSummary.active })}
+                >
+                  {transferSummary.active}
+                </span>
+              )}
+              {transferSummary.failed > 0 && (
+                <span
+                  className="utility-count is-danger"
+                  title={t('{count} 个传输失败', { count: transferSummary.failed })}
+                >
+                  {transferSummary.failed}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`utility-tab ${efficiencyOpen ? 'active' : ''}${efficiencyVisible ? ' is-visible' : ''}`}
+              aria-pressed={efficiencyOpen}
+              onClick={() => clickDockTool('efficiency')}
+              title={t('快捷命令与命令历史')}
+              data-testid="utility-efficiency"
+            >
+              <Icon name="clock" />
+              <span>{t('快捷命令')}</span>
+            </button>
+            <button
+              type="button"
+              className={`utility-tab ${portForwardOpen ? 'active' : ''}${portForwardVisible ? ' is-visible' : ''}`}
+              aria-pressed={portForwardOpen}
+              onClick={() => clickDockTool('portforward')}
+              title={t('端口转发（本地/远程/动态 SOCKS5）')}
+              data-testid="utility-portforward"
+            >
+              <Icon name="server" />
+              <span>
+                {portForwardCount > 0
+                  ? t('转发 ({count})', { count: portForwardCount })
+                  : t('端口转发')}
+              </span>
+            </button>
+          </div>
+          <div className="utility-actions">
+            {dockCollapsed && anyDockOpen(dockOpenState) && (
+              <span className="utility-collapsed-hint" role="status">
+                {t('工具区已收起')}
+              </span>
             )}
-            <SftpPanel
-              sessions={sessions}
-              states={states}
-              preferredSessionId={panelSessionId}
-              pendingOnlySessionIds={pendingConnectSessionIds}
-              menuTarget={panelTarget.sftp}
-              remoteCwdBySession={remoteCwdBySession}
-              onClose={() => {
-                setSftpOpen(false)
-                setPanelTarget((prev) => ({ ...prev, sftp: null }))
-              }}
-              onNotice={showNotice}
-              onEditorDirtyChange={setDirtyRemoteEditor}
-              height={sftpHeight}
-            />
-          </>
-        )}
+            <button
+              type="button"
+              className="icon-btn utility-icon-btn"
+              onClick={toggleDockMaximized}
+              disabled={!anyDockVisible}
+              aria-pressed={dockMaximizeActive}
+              title={dockMaximizeActive ? t('恢复工具区大小') : t('放大当前工具区')}
+              aria-label={dockMaximizeActive ? t('恢复工具区大小') : t('放大当前工具区')}
+              data-testid="utility-maximize"
+            >
+              <Icon name={dockMaximizeActive ? 'collapse' : 'expand'} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn utility-icon-btn"
+              onClick={toggleDockCollapsed}
+              disabled={!anyDockOpen(dockOpenState)}
+              aria-pressed={dockCollapsed}
+              title={dockCollapsed ? t('展开工具区') : t('收起工具区')}
+              aria-label={dockCollapsed ? t('展开工具区') : t('收起工具区')}
+              data-testid="utility-collapse"
+            >
+              <Icon name={dockCollapsed ? 'chevron' : 'close'} />
+            </button>
+          </div>
+        </nav>
 
-        {monitorOpen && (
-            <MonitorPanel
-              sessions={sessions}
-              states={states}
-              preferredSessionId={panelSessionId}
-              pendingOnlySessionIds={pendingConnectSessionIds}
-              menuTarget={panelTarget.monitor}
+        <div className="dock-panels" data-testid="dock-panels">
+        {sftpVisible && sftpResizable && (
+          <PanelResizer
+            side="sftp"
+            value={sftpHeight}
+            min={sftpResizeLimits.min}
+            max={sftpResizeLimits.max}
+            onPreview={previewSftpHeight}
+            onCommit={commitSftpHeight}
+            onCancel={cancelSftpHeight}
+            onStep={stepSftpHeight}
+            onReset={resetSftpHeight}
+          />
+        )}
+        <SftpPanel
+          sessions={sessions}
+          states={states}
+          preferredSessionId={panelSessionId}
+          pendingOnlySessionIds={pendingConnectSessionIds}
+          menuTarget={panelTarget.sftp}
+          remoteCwdBySession={remoteCwdBySession}
+          onClose={() => {
+            setSftpOpen(false)
+            setPanelTarget((prev) => ({ ...prev, sftp: null }))
+          }}
+          onNotice={showNotice}
+          onEditorDirtyChange={setDirtyRemoteEditor}
+          onAttachFileSnippet={handleAttachFileSnippet}
+          height={sftpHeight}
+          hidden={!sftpVisible}
+          queueOpenRequest={queueOpenRequest}
+          onTransferSummary={handleTransferSummary}
+        />
+
+        {everOpenedTools.monitor && (
+          <MonitorPanel
+            sessions={sessions}
+            states={states}
+            preferredSessionId={panelSessionId}
+            pendingOnlySessionIds={pendingConnectSessionIds}
+            menuTarget={panelTarget.monitor}
             onClose={() => {
               setMonitorOpen(false)
               setPanelTarget((prev) => ({ ...prev, monitor: null }))
             }}
             onNotice={showNotice}
+            onAttachToAgent={handleAttachMonitorSnapshot}
+            hidden={!monitorVisible}
           />
         )}
 
-        {execDrawerOpen && (
+        {everOpenedTools.exec && (
           <ExecDrawer
             sessions={sessions}
             states={states}
@@ -3272,10 +3614,11 @@ export default function App(): React.JSX.Element {
               activePaneSnap?.status === 'connected' ? activePaneMeta?.sessionId ?? null : null
             }
             onClose={() => setExecDrawerOpen(false)}
+            hidden={!execVisible}
           />
         )}
 
-        {efficiencyOpen && (
+        {everOpenedTools.efficiency && (
           <EfficiencyPanel
             sessions={sessions}
             activeSessionId={activePaneMeta?.sessionId ?? null}
@@ -3288,10 +3631,11 @@ export default function App(): React.JSX.Element {
             sendSnapshotStaleReason={sendSnapshotStaleReason}
             onClose={() => setEfficiencyOpen(false)}
             onNotice={showNotice}
+            hidden={!efficiencyVisible}
           />
         )}
 
-        {portForwardOpen && (
+        {everOpenedTools.portforward && (
           <PortForwardPanel
             sessions={sessions}
             states={states}
@@ -3302,8 +3646,10 @@ export default function App(): React.JSX.Element {
               setPanelTarget((prev) => ({ ...prev, portForward: null }))
             }}
             onNotice={showNotice}
+            hidden={!portForwardVisible}
           />
         )}
+        </div>
 
         <footer className="status-bar mono">
           <div className="status-left">
@@ -3318,10 +3664,7 @@ export default function App(): React.JSX.Element {
               <button
                 type="button"
                 className="status-mcp-badge"
-                onClick={() => {
-                  setSettingsTab('mcp')
-                  setSettingsOpen(true)
-                }}
+                onClick={() => openSettings('mcp')}
                 title={t('打开 MCP 服务设置')}
               >
                 MCP :{mcpStatus.port}
@@ -3347,21 +3690,23 @@ export default function App(): React.JSX.Element {
         </footer>
       </div>
 
-      {agentOpen && (
+      {(agentOpen || everOpenedAgent) && (
         <>
-          <PanelResizer
-            side="agent"
-            value={panelDisplayed.agent}
-            min={agentResizeLimits.min}
-            max={agentResizeLimits.max}
-            onPreview={(width) => previewPanelWidth('agent', width)}
-            onCommit={(width) => commitPanelWidth('agent', width)}
-            onCancel={(width) => cancelPanelWidth('agent', width)}
-            onStep={(key) => {
-              if (key === 'ArrowLeft' || key === 'ArrowRight') stepPanelWidth('agent', key)
-            }}
-            onReset={() => resetPanelWidth('agent')}
-          />
+          {agentOpen && (
+            <PanelResizer
+              side="agent"
+              value={panelDisplayed.agent}
+              min={agentResizeLimits.min}
+              max={agentResizeLimits.max}
+              onPreview={(width) => previewPanelWidth('agent', width)}
+              onCommit={(width) => commitPanelWidth('agent', width)}
+              onCancel={(width) => cancelPanelWidth('agent', width)}
+              onStep={(key) => {
+                if (key === 'ArrowLeft' || key === 'ArrowRight') stepPanelWidth('agent', key)
+              }}
+              onReset={() => resetPanelWidth('agent')}
+            />
+          )}
           <AgentPanel
             sessions={sessions}
             states={states}
@@ -3373,6 +3718,7 @@ export default function App(): React.JSX.Element {
             activeTerminalId={activePaneSnap?.terminalId ?? null}
             saveHistoryEnabled={settings.aiSaveHistory}
             draftPrompt={draftPrompt}
+            attachmentRequest={attachmentRequest}
             onFillTerminal={(code) => {
               const sourcePaneId = activeTab?.activePaneId
               if (sourcePaneId) requestSend(sourcePaneId, code, false, 'agent')
@@ -3381,6 +3727,7 @@ export default function App(): React.JSX.Element {
             onOpenSftpPath={openSftpForAgentPath}
             onClose={() => applyPanelsOpen(sidebarOpen, false)}
             onNotice={showNotice}
+            hidden={!agentOpen}
           />
         </>
       )}
@@ -3420,8 +3767,24 @@ export default function App(): React.JSX.Element {
         />
       )}
 
+      {bookmarkManagerSession && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={() => setBookmarkManagerSession(null)}
+        >
+          <SftpBookmarksPanel
+            session={bookmarkManagerSession}
+            mode="offline"
+            canOpen={false}
+            unavailableReason={t('请在已连接会话的文件面板中打开')}
+            onClose={() => setBookmarkManagerSession(null)}
+            onNotice={showNotice}
+          />
+        </div>
+      )}
+
       {settingsOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}>
+        <div className="modal-backdrop" onMouseDown={() => closeSettings()}>
           <div
             className="modal settings-modal"
             role="dialog"
@@ -3434,7 +3797,7 @@ export default function App(): React.JSX.Element {
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => setSettingsOpen(false)}
+                onClick={() => closeSettings()}
                 title={t('关闭设置')}
               >
                 ×
@@ -3545,8 +3908,15 @@ export default function App(): React.JSX.Element {
                         void updateSetting({ aiSaveHistory: e.target.checked })
                       }
                     />
-                    <span>{t('保存 AI 对话历史（审计日志不受影响）')}</span>
+                    <span>
+                      {t('保存 AI 对话历史与任务记录（更改从下一次发送生效；工具审计单独保留）')}
+                    </span>
                   </label>
+                  <div className="update-hint">
+                    {t(
+                      '关闭后不再新写对话、消息、任务记录或运行记录，已有记录仍可只读浏览；工具审计保持独立策略，单独保留。'
+                    )}
+                  </div>
                 </div>
                 <div className="update-section">
                   <div className="update-section-head">
@@ -3793,6 +4163,9 @@ export default function App(): React.JSX.Element {
                   settings={settings}
                   resolvedTheme={appearance.resolvedTheme}
                   onChange={updateSetting}
+                  differingScrollbackCount={scrollbackDiffCount}
+                  openTerminalCount={openTerminalCount}
+                  focusTerminalPreferences={settingsFocusTerminalPrefs}
                 />
               ) : (
                 <McpSettingsSection
@@ -3804,7 +4177,7 @@ export default function App(): React.JSX.Element {
                 />
               )}
               <div className="modal-actions">
-                <button type="button" className="btn-primary" onClick={() => setSettingsOpen(false)}>
+                <button type="button" className="btn-primary" onClick={() => closeSettings()}>
                   {t('关闭')}
                 </button>
               </div>
@@ -3862,6 +4235,13 @@ export default function App(): React.JSX.Element {
             </div>
           </div>
         </div>
+      )}
+
+      {exitDialog && (
+        <ExitDialogModal
+          request={exitDialog}
+          onRespond={(action, remember) => void handleExitDialogRespond(action, remember)}
+        />
       )}
 
       {currentHostkey && (
