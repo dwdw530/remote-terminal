@@ -674,6 +674,8 @@ const EN: Record<string, string> = {
   '下载更新失败': 'Failed to download update',
   '更新检查失败': 'Update check failed',
   '重启安装失败': 'Failed to restart and install',
+  '更新安装请求已失效，请重新点击安装':
+    'The install request has expired; click install again',
   '下载中 {percent}%': 'Downloading {percent}%',
   '检查更新': 'Check for updates',
   '正在检查…': 'Checking…',
@@ -1530,6 +1532,149 @@ const EN: Record<string, string> = {
   '上传文件': 'Upload file',
   '下载文件': 'Download file',
   '删除文件': 'Delete file',
+  '目录比较': 'Compare directories',
+  '只读预览': 'Read-only preview',
+  '关闭目录比较': 'Close directory compare',
+  '远端 · {session}　{userHostPort}': 'Remote · {session}　{userHostPort}',
+  '包含双方共有的子目录': 'Include subdirectories present on both sides',
+  '只比较名称、类型、大小和修改时间，不读取文件内容。':
+    'Compares names, types, sizes and modification times only; never reads file contents.',
+  '停止比较': 'Stop comparing',
+  '重新比较': 'Compare again',
+  '开始比较': 'Start compare',
+  '包含共有子目录': 'Including common subdirectories',
+  '仅当前层': 'Current level only',
+  '部分结果': 'Partial result',
+  '可尝试关闭“包含双方共有的子目录”或缩小目录范围后重试。':
+    'Try turning off "Include subdirectories present on both sides" or comparing a narrower folder.',
+  '{differences} 项差异 · {uncompared} 项未比较 · 共 {total} 项':
+    '{differences} differences · {uncompared} uncompared · {total} total',
+  '筛选结果': 'Filter results',
+  '搜索相对路径': 'Search relative paths',
+  '比较结果': 'Compare results',
+  '正在比较…': 'Comparing…',
+  '正在读取两侧目录，可以随时停止。':
+    'Reading both directories; you can stop at any time.',
+  '目标已失效': 'Target is no longer valid',
+  '请关闭此窗口，重新连接或核对两侧目录后再试。':
+    'Close this dialog, reconnect or verify both directories, then try again.',
+  '无法读取根目录': 'Cannot read the root directory',
+  '读取超时': 'Read timed out',
+  '目录过大或条目过多': 'Directory or result is too large',
+  '比较失败': 'Comparison failed',
+  '已停止比较': 'Comparison stopped',
+  '本次结果已丢弃。': 'This result was discarded.',
+  '核对两侧目录后开始': 'Verify both directories, then start',
+  '只读取目录和属性，不传输或修改文件。':
+    'Only directory entries and attributes are read; nothing is transferred or modified.',
+  '两侧目录均为空': 'Both directories are empty',
+  '未发现属性差异': 'No attribute differences found',
+  '没有匹配的条目': 'No matching entries',
+  '查看全部': 'Show all',
+  '两侧文件属性': 'Attributes on both sides',
+  '相对路径': 'Relative path',
+  '本地 · 大小 / 修改时间': 'Local · Size / Modified',
+  '远端 · 大小 / 修改时间': 'Remote · Size / Modified',
+  '再显示 {n} 项': 'Show {n} more',
+  '已显示 {shown} / {total} 项': 'Showing {shown} / {total}',
+  '显示 {shown} / {total} 项': 'Showing {shown} / {total}',
+  '修改时间按秒比较 · 未校验文件内容':
+    'Modification times compared by seconds · file contents not verified',
+  '目录比较：{reason}': 'Compare directories: {reason}',
+  '只读比较本地与远端目录的名称、类型、大小和修改时间':
+    'Read-only comparison of names, types, sizes and modification times on both sides',
+  '该窗格待连接，请先点击“连接此窗格”后再比较目录':
+    'This pane is waiting to connect; click "Connect this pane" before comparing directories',
+  '会话未连接，请先连接后再比较目录':
+    'Session is not connected; connect first before comparing directories',
+  '正在打开书签，请稍候再比较目录': 'Opening a bookmark; wait before comparing directories',
+  '请先关闭当前编辑、输入或冲突弹窗后再比较目录':
+    'Close the current editor, prompt or conflict dialog before comparing directories',
+  '请先刷新本地目录': 'Please refresh the local directory first',
+  '请先加载本地目录后再比较': 'Load the local directory before comparing',
+  '请先刷新远端目录': 'Please refresh the remote directory first',
+  '请先加载远端目录后再比较': 'Load the remote directory before comparing',
+  '请先关闭书签或当前弹窗后再比较目录':
+    'Close the bookmarks or current dialog before comparing directories',
+  '符号链接': 'Symbolic link',
+  '特殊类型': 'Special type',
+  '类型未知': 'Unknown type',
+  '大小未知': 'Unknown size',
+  '时间未知': 'Unknown time',
+  '未找到': 'Not found',
+  '无法确认': 'Cannot confirm',
+  '未读取链接目标': 'Link target was not read',
+  '目录自身大小与修改时间不参与比较':
+    "The directory's own size and modification time are not compared",
+  '{n} 字节': '{n} bytes',
+  '—': '—',
+  '未比较': 'Uncompared',
+  '名称冲突': 'Name conflict',
+  '类型冲突': 'Type conflict',
+  '属性不同': 'Attributes differ',
+  '仅本地': 'Local only',
+  '仅远端': 'Remote only',
+  '属性相同': 'Attributes match',
+  '共有目录': 'Common directory',
+  '跳过链接': 'Skipped link',
+  '达到限制': 'Limit reached',
+  '目录已变化': 'Directory changed',
+  '无法读取': 'Cannot read',
+  '名称无效': 'Invalid name',
+  '重复名称': 'Duplicate name',
+  '索引不完整': 'Incomplete name index',
+  '属性未知': 'Attributes unknown',
+  '需关注': 'Needs attention',
+  '属性相同 / 共有目录': 'Matching attributes / common directories',
+  '名称仅大小写、规范形式或尾点尾空格不同，未自动配对。':
+    'Names differ only by case, normalization or trailing dots/spaces; they were not paired automatically.',
+  '同一侧存在多个共享冲突名称的条目，整组保留各个原名。':
+    'One side has several entries sharing a conflicting name; all original names are kept.',
+  '文件字节数不同。': 'File byte sizes differ.',
+  '修改时间（秒级）不同。': 'Modification times differ at second precision.',
+  '远端目录已完整列出，未找到同名条目。':
+    'The remote directory was listed completely and has no entry with this name.',
+  '本地目录已完整列出，未找到同名条目。':
+    'The local directory was listed completely and has no entry with this name.',
+  '大小与秒级修改时间相同，未校验文件内容。':
+    'Size and second-precision modification time match; file contents were not verified.',
+  '未勾选“包含双方共有的子目录”，未检查目录内部。':
+    'Common subdirectories are not included, so their contents were not checked.',
+  '比较跳过符号链接或接合点，未读取链接目标。':
+    'Symbolic links and junctions are skipped; their targets were not read.',
+  '跳过特殊文件类型（设备、管道或套接字）。':
+    'Special file types (devices, pipes or sockets) are skipped.',
+  '无法确认条目类型，未进行比较。': 'The entry type could not be confirmed, so it was not compared.',
+  '属性缺失或不可靠，未知值不填零，未进行比较。':
+    'Attributes are missing or unreliable; unknown values are not filled with zero and the entry was not compared.',
+  '该侧无法读取此条目。': 'This entry could not be read on this side.',
+  '读取超时，未完成该范围。': 'Reading timed out before this range completed.',
+  '超过遍历深度上限（16 层），未读取更深层。':
+    'Exceeded the traversal depth limit (16 levels); deeper entries were not read.',
+  '超过条目上限（10,000 项），未读取该范围。':
+    'Exceeded the entry limit (10,000 entries); this range was not read.',
+  '结果超过大小上限（8 MiB），未读取该范围。':
+    'Exceeded the result size limit (8 MiB); this range was not read.',
+  '无法读取该子目录，子项未参与比较。':
+    'The subdirectory could not be read, so its children were not compared.',
+  '目录在比较过程中被替换或发生变化，已停止该分支。':
+    'The directory was replaced or changed during comparison; this branch was stopped.',
+  '名称包含不允许的字符或路径片段，未进行比较。':
+    'The name contains disallowed characters or path segments and was not compared.',
+  '名称解码损坏，无法确认原名。': 'The name was not validly decoded, so the original name cannot be confirmed.',
+  '名称为 Windows 保留名称，不能安全比较。':
+    'The name is reserved on Windows and cannot be compared safely.',
+  '名称包含 Windows 不可表示的字符（如尾点、尾空格或特殊符号）。':
+    'The name contains characters Windows cannot represent (such as trailing dots/spaces or special symbols).',
+  '同一侧存在重复原名，无法确认条目。':
+    'The same original name appears more than once on one side, so the entry cannot be confirmed.',
+  '该目录存在无法确认的原名，未推断另一侧缺失。':
+    'This directory has a name that cannot be confirmed, so missing entries on the other side were not inferred.',
+  '两侧类型不同（一侧为普通文件，另一侧为目录），未进入该目录。':
+    'The types differ (one ordinary file, one directory); the directory was not entered.',
+  '整组保留各个原名，未自动配对，也不下钻。':
+    'All original names are kept; entries were not paired automatically and were not descended into.',
+  '该侧原因：{reason}': 'Reason on this side: {reason}',
 }
 
 const PATTERNS: Array<{ re: RegExp; to: (...groups: string[]) => string }> = [

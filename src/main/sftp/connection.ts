@@ -22,13 +22,13 @@ export class SftpConnectionManager extends EventEmitter {
     sessionId: string,
     operation: (sftp: SFTPWrapper) => Promise<T>
   ): Promise<T> {
-    const client = await this.pool.acquire(sessionId)
-    const connectionId = this.pool.connectionId(sessionId)
+    const lease = await this.pool.acquireLease(sessionId)
     try {
-      return await operation(await this.getChannel(sessionId, client))
+      return await operation(await this.getChannel(sessionId, lease.client))
     } finally {
-      // An old operation must not release a reference on a reconnected session.
-      if (this.pool.connectionId(sessionId) === connectionId) this.pool.release(sessionId)
+      // The lease is bound to this connection generation; a late finish can
+      // never release a replacement connection's reference.
+      lease.release()
     }
   }
 

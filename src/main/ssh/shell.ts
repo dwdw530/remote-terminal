@@ -43,6 +43,7 @@ const MAX_RECENT_CHARS = 128 * 1024
 interface ManagedTerminal {
   terminalId: string
   sessionId: string
+  releaseConnection: () => void
   stream: ClientChannel
   decoder: StringDecoder
   pendingParts: string[]
@@ -92,7 +93,8 @@ export class TerminalManager extends EventEmitter {
         ? input.term
         : 'xterm-256color'
 
-    const client = await sshPool.acquire(input.sessionId)
+    const lease = await sshPool.acquireLease(input.sessionId)
+    const client = lease.client
     let stream: ClientChannel
     try {
       const { promise: shellPromise, resolve: resolveShell, reject: rejectShell } =
@@ -103,7 +105,7 @@ export class TerminalManager extends EventEmitter {
       })
       stream = await shellPromise
     } catch (err) {
-      sshPool.release(input.sessionId)
+      lease.release()
       throw err instanceof Error ? err : new Error(String(err))
     }
 
@@ -111,6 +113,7 @@ export class TerminalManager extends EventEmitter {
     const managed: ManagedTerminal = {
       terminalId,
       sessionId: input.sessionId,
+      releaseConnection: lease.release,
       stream,
       decoder: new StringDecoder('utf8'),
       pendingParts: [],
@@ -418,7 +421,7 @@ export class TerminalManager extends EventEmitter {
     }
 
     this.terminals.delete(term.terminalId)
-    sshPool.release(term.sessionId)
+    term.releaseConnection()
 
     const event: TerminalExitEvent = {
       terminalId: term.terminalId,

@@ -3,6 +3,7 @@ import { join, resolve } from 'path'
 import { autoUpdater } from 'electron-updater'
 import { registerIpc } from './ipc'
 import { initDatabase, closeDatabase, getDb } from './store/db'
+import { DatabaseCompatibilityError } from './store/migrations'
 import {
   getSettings,
   setSettingsDbProvider,
@@ -67,6 +68,38 @@ import {
 import type { AppSettings, ResolvedTheme, SessionNetworkContext } from '@shared/types'
 
 let updateController: UpdateController | null = null
+let databaseFailureDialogShown = false
+
+/**
+ * Reports an unrecoverable database initialization failure once and exits
+ * cleanly. The message never includes database rows, secrets or paths that
+ * could leak user content.
+ */
+async function showDatabaseStartupFailure(err: unknown): Promise<void> {
+  if (databaseFailureDialogShown) return
+  databaseFailureDialogShown = true
+  // Only our own compatibility errors are repeated verbatim; generic SQLite or
+  // migration failures could mention schema details, so keep the message brief.
+  const message =
+    err instanceof DatabaseCompatibilityError && err.message
+      ? err.message
+      : '无法读取数据库版本信息'
+  try {
+    await dialog.showMessageBox({
+      type: 'error',
+      title: tr('数据库升级失败'),
+      message: tr('数据库无法安全打开，程序已停止启动。'),
+      detail: `${tr(message)}\n\n${tr('请保留数据目录，不要删除数据库文件。')}`,
+      buttons: [tr('退出程序')],
+      defaultId: 0,
+      noLink: true
+    })
+  } catch {
+    // Even if the dialog cannot be shown, exit without touching data.
+  }
+  setQuitting(true)
+  app.quit()
+}
 let mcpController: McpController | null = null
 let appearanceController: AppearanceController | null = null
 const monitorManager = new MonitorManager({
@@ -256,7 +289,14 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     app.setAppUserModelId('com.remote-terminal.app')
-    initDatabase()
+    try {
+      initDatabase()
+    } catch (err) {
+      // A future/corrupt/unreadable database must stop startup before IPC,
+      // windows, tray or background services touch any persisted state.
+      void showDatabaseStartupFailure(err)
+      return
+    }
     setSettingsDbProvider(() => getDb())
     appearanceController = new AppearanceController({
       nativeTheme: {
@@ -389,7 +429,10 @@ if (!gotLock) {
       portForwardManager,
       mcpController,
       rdpLauncher,
-      appearanceController
+      appearanceController,
+      process.env.REMOTE_TERMINAL_INSTALL_CONFIRM_TTL_MS
+        ? Number(process.env.REMOTE_TERMINAL_INSTALL_CONFIRM_TTL_MS)
+        : undefined
     )
     applyAppMenu()
     createWindow()
@@ -419,6 +462,8 @@ if (!gotLock) {
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
     })
+  }).catch((err) => {
+    void showDatabaseStartupFailure(err)
   })
 }
 

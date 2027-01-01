@@ -247,7 +247,89 @@ export const MIGRATIONS: Migration[] = [
   }
 ]
 
+/** Highest migration version supported by this build. */
+export const MAX_SUPPORTED_SCHEMA_VERSION = MIGRATIONS.reduce(
+  (max, migration) => Math.max(max, migration.version),
+  0
+)
+
+/** Error raised when the database must not be touched automatically. */
+export class DatabaseCompatibilityError extends Error {
+  readonly code: 'future-version' | 'corrupt-version' | 'unreadable'
+  readonly foundVersion: number | null
+
+  constructor(
+    code: 'future-version' | 'corrupt-version' | 'unreadable',
+    foundVersion: number | null,
+    cause?: unknown
+  ) {
+    const details =
+      code === 'future-version'
+        ? `数据库版本为 v${foundVersion}，高于本程序支持的 v${MAX_SUPPORTED_SCHEMA_VERSION}。`
+        : code === 'corrupt-version'
+          ? '数据库版本记录损坏。'
+          : '无法读取数据库版本信息。'
+    super(
+      `${details} 已停止启动以保护现有数据；请保留该数据文件，改用匹配的程序版本，或从备份恢复后重试。`,
+      cause === undefined ? undefined : { cause }
+    )
+    this.name = 'DatabaseCompatibilityError'
+    this.code = code
+    this.foundVersion = foundVersion
+  }
+}
+
+/**
+ * Verifies that an already-populated database was created by a compatible
+ * build before any table or version row is modified. New/empty databases are
+ * allowed to proceed to normal migration.
+ */
+export function assertDatabaseCompatible(
+  conn: DatabaseSync,
+  migrations: Migration[] = MIGRATIONS
+): void {
+  const maxSupported = migrations.reduce((max, migration) => Math.max(max, migration.version), 0)
+  let objects: Array<{ type: string; name: string }>
+  try {
+    objects = conn
+      .prepare(
+        "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND type IN ('table', 'view', 'trigger', 'index')"
+      )
+      .all() as Array<{ type: string; name: string }>
+  } catch (err) {
+    throw new DatabaseCompatibilityError('unreadable', null, err)
+  }
+  const hasSchemaTable = objects.some(
+    (item) => item.type === 'table' && item.name === 'schema_version'
+  )
+  const userTables = objects.filter(
+    (item) => item.type === 'table' && item.name !== 'schema_version'
+  )
+  if (!hasSchemaTable) {
+    // A database with tables but no version table is a damaged or foreign
+    // database; do not guess its version or initialize over it.
+    if (userTables.length > 0) throw new DatabaseCompatibilityError('corrupt-version', null)
+    return
+  }
+  let rows: Array<{ version: unknown }>
+  try {
+    rows = conn.prepare('SELECT version FROM schema_version LIMIT 2').all() as Array<{
+      version: unknown
+    }>
+  } catch (err) {
+    throw new DatabaseCompatibilityError('corrupt-version', null, err)
+  }
+  if (rows.length !== 1) throw new DatabaseCompatibilityError('corrupt-version', null)
+  const raw = rows[0].version
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+    throw new DatabaseCompatibilityError('corrupt-version', null)
+  }
+  if (raw > maxSupported) throw new DatabaseCompatibilityError('future-version', raw)
+}
+
 export function migrateDatabase(conn: DatabaseSync, migrations: Migration[] = MIGRATIONS): void {
+  // Refuse to modify a future/corrupt database even when called directly.
+  assertDatabaseCompatible(conn, migrations)
   conn.exec(
     'CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL CHECK (version >= 0));'
   )

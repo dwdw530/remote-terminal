@@ -28,8 +28,25 @@ class FakeUpdater {
     return this
   }
 
+  off(event, listener) {
+    const list = this.listeners.get(event) ?? []
+    this.listeners.set(
+      event,
+      list.filter((item) => item !== listener)
+    )
+    return this
+  }
+
+  removeListener(event, listener) {
+    return this.off(event, listener)
+  }
+
+  listenerCount(event) {
+    return (this.listeners.get(event) ?? []).length
+  }
+
   emit(event, ...args) {
-    for (const listener of this.listeners.get(event) ?? []) listener(...args)
+    for (const listener of [...(this.listeners.get(event) ?? [])]) listener(...args)
   }
 
   async checkForUpdates() {
@@ -315,9 +332,10 @@ test('silent check failures stay quiet; manual check failures switch to error', 
   eventHarness.controller.dispose()
 })
 
-test('installUpdate runs setQuitting(true) -> destroyTray() -> quitAndInstall(false, true) and rolls back on error', () => {
+test('installUpdate runs setQuitting(true) -> destroyTray() -> quitAndInstall(false, true) and rolls back on error', async () => {
   const success = createHarness({ settings: { autoDownloadUpdates: false } })
   success.updater.emit('update-available', { version: '0.2.0' })
+  await success.controller.downloadUpdate()
   success.updater.emit('update-downloaded', { version: '0.2.0' })
   assert.equal(success.controller.getState().phase, 'downloaded')
   success.events.length = 0
@@ -337,6 +355,7 @@ test('installUpdate runs setQuitting(true) -> destroyTray() -> quitAndInstall(fa
     closeAction: 'tray'
   })
   failing.updater.emit('update-available', { version: '0.2.0' })
+  await failing.controller.downloadUpdate()
   failing.updater.emit('update-downloaded', { version: '0.2.0' })
   failing.updater.quitImpl = () => {
     throw new Error('installer failed')
@@ -455,4 +474,436 @@ test('release notes are converted to truncated plain text', () => {
   assert.equal(notes?.includes('<'), false)
   const long = sanitizeReleaseNotes('a'.repeat(5000))
   assert.equal(long?.length, 4000)
+})
+
+test('same-version revision or older version never enters downloading; unsolicited completion is ignored', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true }
+  })
+  harness.updater.emit('update-available', { version: '0.5.0+20261230' })
+  assert.equal(harness.controller.getState().phase, 'available')
+  assert.equal(harness.controller.getState().availableVersion, '0.5.0+20261230')
+  assert.equal(harness.updater.downloadCalls, 0)
+
+  // Older candidate must not replace the revision on offer.
+  harness.updater.emit('update-available', { version: '0.4.0' })
+  assert.equal(harness.controller.getState().phase, 'available')
+  assert.equal(harness.controller.getState().availableVersion, '0.5.0+20261230')
+  assert.equal(harness.updater.downloadCalls, 0)
+
+  // Unsolicited old completion while available must not create install eligibility.
+  harness.updater.emit('update-downloaded', { version: '0.4.0' })
+  assert.equal(harness.controller.getState().phase, 'available')
+  assert.equal(harness.controller.getState().downloadedVersion, null)
+  assert.equal(harness.controller.getInstallCandidateVersion(), null)
+  assert.throws(() => harness.controller.installUpdate())
+  assert.equal(harness.updater.quitCalls.length, 0)
+
+  for (const bad of ['', '   ', 'abc', null, '0.5.0', 'v0.5.0+20261230']) {
+    harness.updater.emit('update-available', { version: bad })
+    assert.equal(harness.controller.getState().phase, 'available')
+    assert.equal(harness.controller.getState().availableVersion, '0.5.0+20261230')
+  }
+  assert.equal(harness.updater.downloadCalls, 0)
+  harness.controller.dispose()
+})
+
+test('0.5.1 auto-downloads once; v prefix accepted; revision stays manual-download only', async () => {
+  const newer = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true }
+  })
+  newer.updater.emit('update-available', { version: 'v0.5.1', releaseNotes: 'fix' })
+  assert.equal(newer.controller.getState().phase, 'downloading')
+  assert.equal(newer.controller.getState().availableVersion, 'v0.5.1')
+  assert.equal(newer.updater.downloadCalls, 1)
+  newer.updater.emit('update-downloaded', { version: '0.5.1' })
+  assert.equal(newer.controller.getState().phase, 'downloaded')
+  assert.equal(newer.controller.getInstallCandidateVersion(), 'v0.5.1')
+
+  // Duplicate completion must not change state or re-download.
+  newer.updater.emit('update-downloaded', { version: '0.5.1' })
+  assert.equal(newer.updater.downloadCalls, 1)
+  assert.equal(newer.controller.getState().phase, 'downloaded')
+  newer.controller.dispose()
+
+  const revision = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true }
+  })
+  revision.updater.emit('update-available', { version: '0.5.0+20261231' })
+  assert.equal(revision.controller.getState().phase, 'available')
+  assert.equal(revision.controller.getState().availableVersion, '0.5.0+20261231')
+  assert.equal(revision.updater.downloadCalls, 0)
+
+  // Manual download is allowed for the revision and can complete.
+  await revision.controller.downloadUpdate()
+  assert.equal(revision.updater.downloadCalls, 1)
+  revision.updater.emit('update-downloaded', { version: '0.5.0+20261231' })
+  assert.equal(revision.controller.getState().phase, 'downloaded')
+  assert.equal(revision.controller.getInstallCandidateVersion(), '0.5.0+20261231')
+  revision.controller.dispose()
+})
+
+test('late lower version, mismatched completion and lower replacement candidate are ignored', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true }
+  })
+  harness.updater.emit('update-available', { version: '0.5.1' })
+  assert.equal(harness.controller.getState().phase, 'downloading')
+
+  // Download completion for a different version is ignored.
+  harness.updater.emit('update-downloaded', { version: '0.5.0+20261230' })
+  assert.equal(harness.controller.getState().phase, 'downloading')
+  assert.equal(harness.controller.getState().downloadedVersion, null)
+
+  // Lower candidate cannot replace the valid candidate.
+  harness.updater.emit('update-available', { version: '0.4.9' })
+  assert.equal(harness.controller.getState().availableVersion, '0.5.1')
+  assert.equal(harness.updater.downloadCalls, 1)
+
+  harness.updater.emit('update-downloaded', { version: '0.5.1' })
+  assert.equal(harness.controller.getState().phase, 'downloaded')
+  assert.equal(harness.controller.getInstallCandidateVersion(), '0.5.1')
+
+  // Late lower completion after download is ignored.
+  harness.updater.emit('update-downloaded', { version: '0.4.0' })
+  assert.equal(harness.controller.getState().phase, 'downloaded')
+  assert.equal(harness.controller.getState().downloadedVersion, '0.5.1')
+  harness.controller.dispose()
+})
+
+test('check return value and update-available event together start exactly one download', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true }
+  })
+  harness.updater.checkImpl = () => {
+    harness.updater.emit('update-available', { version: '0.5.1' })
+    return { isUpdateAvailable: true, updateInfo: { version: '0.5.1' } }
+  }
+  const state = await harness.controller.checkForUpdates(false)
+  assert.equal(state.phase, 'downloading')
+  assert.equal(harness.updater.downloadCalls, 1)
+  assert.equal(harness.controller.getState().availableVersion, '0.5.1')
+
+  // Duplicate event while downloading is ignored.
+  harness.updater.emit('update-available', { version: '0.5.1' })
+  assert.equal(harness.updater.downloadCalls, 1)
+  harness.controller.dispose()
+})
+
+test('ignored version shows manually but never auto-downloads; failure can retry', async () => {
+  const ignored = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true, ignoredUpdateVersion: '0.5.1' }
+  })
+  ignored.updater.emit('update-available', { version: '0.5.1' })
+  assert.equal(ignored.controller.getState().phase, 'available')
+  assert.equal(ignored.updater.downloadCalls, 0)
+  // Duplicate event while available must not re-download or re-emit state churn.
+  let states = 0
+  ignored.controller.subscribe(() => {
+    states += 1
+  })
+  ignored.updater.emit('update-available', { version: '0.5.1' })
+  assert.equal(states, 0)
+  assert.equal(ignored.updater.downloadCalls, 0)
+  ignored.controller.dispose()
+
+  const retry = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true }
+  })
+  let fail = true
+  let rejectFirst
+  const firstDownload = new Promise((_, reject) => {
+    rejectFirst = reject
+  })
+  retry.updater.downloadImpl = async () => {
+    if (fail) return firstDownload
+    return []
+  }
+  retry.updater.emit('update-available', { version: '0.5.1' })
+  fail = false
+  rejectFirst(new Error('network reset'))
+  await firstDownload.catch(() => {})
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(retry.controller.getState().phase, 'error')
+  assert.equal(retry.updater.downloadCalls, 1)
+  assert.equal(retry.controller.getInstallCandidateVersion(), null)
+
+  fail = false
+  retry.updater.emit('update-available', { version: '0.5.1' })
+  assert.equal(retry.controller.getState().phase, 'downloading')
+  assert.equal(retry.updater.downloadCalls, 2)
+  retry.updater.emit('update-downloaded', { version: '0.5.1' })
+  assert.equal(retry.controller.getState().phase, 'downloaded')
+  retry.controller.dispose()
+})
+
+test('install fallback restores quit flag and tray when quitAndInstall never exits', async () => {
+  const events = []
+  const updater = new FakeUpdater(events)
+  const settings = {
+    language: 'zh',
+    closeAction: 'tray',
+    autoCheckUpdates: true,
+    autoDownloadUpdates: false,
+    ignoredUpdateVersion: null
+  }
+  const controller = new UpdateController({
+    isPackaged: true,
+    portable: false,
+    currentVersion: '0.5.0',
+    owner: 'acme',
+    repo: 'remote',
+    updater,
+    getSettings: () => ({ ...settings }),
+    updateSettings: (patch) => Object.assign(settings, patch),
+    setQuitting: (value) => events.push(`setQuitting:${value}`),
+    destroyTray: () => events.push('destroyTray'),
+    ensureTray: () => events.push('ensureTray'),
+    getCloseAction: () => 'tray',
+    installFallbackMs: 20
+  })
+  updater.emit('update-available', { version: '0.6.0' })
+  await controller.downloadUpdate()
+  updater.emit('update-downloaded', { version: '0.6.0' })
+  events.length = 0
+  controller.installUpdate()
+  assert.equal(controller.getState().phase, 'installing')
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(controller.getState().phase, 'downloaded')
+  assert.equal(controller.getState().error, null)
+  assert.deepEqual(events, [
+    'setQuitting:true',
+    'destroyTray',
+    'quitAndInstall:false:true',
+    'setQuitting:false',
+    'ensureTray'
+  ])
+  // After fallback recovery, a fresh install attempt is still possible.
+  controller.installUpdate()
+  assert.equal(updater.quitCalls.length, 2)
+  controller.dispose()
+})
+
+test('lower returned candidate keeps an already downloaded candidate installable', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: false }
+  })
+  harness.updater.emit('update-available', { version: '0.6.0' })
+  await harness.controller.downloadUpdate()
+  harness.updater.emit('update-downloaded', { version: '0.6.0' })
+  assert.equal(harness.controller.getState().phase, 'downloaded')
+  assert.equal(harness.controller.getInstallCandidateVersion(), '0.6.0')
+
+  harness.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.5.1' }
+  })
+  const state = await harness.controller.checkForUpdates()
+  assert.equal(state.phase, 'downloaded')
+  assert.equal(state.availableVersion, '0.6.0')
+  assert.equal(state.downloadedVersion, '0.6.0')
+  assert.equal(harness.controller.getInstallCandidateVersion(), '0.6.0')
+  harness.controller.dispose()
+})
+
+test('consecutive manual checks keep the higher candidate when the second result returns a lower version', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: false }
+  })
+  harness.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.6.0', releaseNotes: 'six' }
+  })
+  const first = await harness.controller.checkForUpdates()
+  assert.equal(first.phase, 'available')
+  assert.equal(first.availableVersion, '0.6.0')
+  assert.equal(first.error, null)
+  assert.equal(harness.updater.downloadCalls, 0)
+
+  harness.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.5.1', releaseNotes: 'one' }
+  })
+  const second = await harness.controller.checkForUpdates()
+  // A lower returned candidate must not erase the valid candidate already shown.
+  assert.equal(second.phase, 'available')
+  assert.equal(second.availableVersion, '0.6.0')
+  assert.equal(second.releaseNotes, 'six')
+  assert.equal(second.error, null)
+  assert.equal(harness.updater.checkCalls, 2)
+  assert.equal(harness.updater.downloadCalls, 0)
+  assert.equal(harness.controller.getInstallCandidateVersion(), null)
+  harness.controller.dispose()
+})
+
+test('lower event emitted during a check does not turn its own valid return result into not-available', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: false }
+  })
+  harness.updater.emit('update-available', { version: '0.6.0', releaseNotes: 'six' })
+  assert.equal(harness.controller.getState().phase, 'available')
+
+  harness.updater.checkImpl = async () => {
+    harness.updater.emit('update-available', { version: '0.5.1', releaseNotes: 'late' })
+    return { isUpdateAvailable: true, updateInfo: { version: '0.5.1', releaseNotes: 'late' } }
+  }
+  const state = await harness.controller.checkForUpdates()
+  assert.equal(state.phase, 'available')
+  assert.equal(state.availableVersion, '0.6.0')
+  assert.equal(harness.updater.checkCalls, 1)
+  assert.equal(harness.updater.downloadCalls, 0)
+  harness.controller.dispose()
+
+  // The same sequence starting from idle must settle on a real candidate,
+  // never checking or not-available.
+  const fresh = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: false }
+  })
+  fresh.updater.checkImpl = async () => {
+    fresh.updater.emit('update-available', { version: '0.6.0' })
+    return { isUpdateAvailable: true, updateInfo: { version: '0.5.1' } }
+  }
+  const freshState = await fresh.controller.checkForUpdates()
+  assert.equal(freshState.phase, 'available')
+  assert.equal(freshState.availableVersion, '0.6.0')
+  fresh.controller.dispose()
+})
+
+test('stale late events during and after a check cannot clear or hang a new check result', async () => {
+  // An event-driven stale not-available before the return value arrives.
+  const interleaved = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: false }
+  })
+  interleaved.updater.checkImpl = async () => {
+    interleaved.updater.emit('update-not-available')
+    interleaved.updater.emit('update-available', { version: '0.5.1' })
+    interleaved.updater.emit('update-available', { version: '0.6.0' })
+    return { isUpdateAvailable: true, updateInfo: { version: '0.6.0' } }
+  }
+  const interleavedState = await interleaved.controller.checkForUpdates()
+  assert.equal(interleavedState.phase, 'available')
+  assert.equal(interleavedState.availableVersion, '0.6.0')
+  assert.equal(interleaved.updater.downloadCalls, 0)
+  interleaved.controller.dispose()
+
+  // A late lower available after the check settled stays ignored.
+  const settled = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: false }
+  })
+  settled.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.6.0' }
+  })
+  await settled.controller.checkForUpdates()
+  settled.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.5.1' }
+  })
+  settled.updater.emit('update-available', { version: '0.5.1' })
+  assert.equal(settled.controller.getState().availableVersion, '0.6.0')
+  const afterLate = await settled.controller.checkForUpdates()
+  assert.equal(afterLate.phase, 'available')
+  assert.equal(afterLate.availableVersion, '0.6.0')
+  assert.equal(settled.updater.checkCalls, 2)
+  settled.controller.dispose()
+
+  // The same lower-return sequence with auto-download enabled stays available
+  // for the higher candidate and never downloads the lower version.
+  const auto = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true, ignoredUpdateVersion: '0.6.0' }
+  })
+  auto.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.6.0' }
+  })
+  await auto.controller.checkForUpdates()
+  auto.settings.ignoredUpdateVersion = null
+  auto.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.5.1' }
+  })
+  const autoState = await auto.controller.checkForUpdates()
+  assert.equal(autoState.phase, 'available')
+  assert.equal(autoState.availableVersion, '0.6.0')
+  assert.equal(auto.updater.downloadCalls, 0)
+  auto.controller.dispose()
+})
+
+test('repeated checks with genuinely no update report not-available and clear candidates', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: false }
+  })
+  harness.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.6.0' }
+  })
+  const first = await harness.controller.checkForUpdates()
+  assert.equal(first.phase, 'available')
+  assert.equal(first.availableVersion, '0.6.0')
+
+  harness.updater.checkImpl = async () => ({
+    isUpdateAvailable: false,
+    updateInfo: { version: '0.5.0' }
+  })
+  const second = await harness.controller.checkForUpdates()
+  assert.equal(second.phase, 'not-available')
+  assert.equal(second.availableVersion, null)
+  assert.equal(second.downloadedVersion, null)
+  assert.equal(second.error, null)
+  assert.equal(harness.updater.downloadCalls, 0)
+
+  // A third check can still find a newer candidate.
+  harness.updater.checkImpl = async () => ({
+    isUpdateAvailable: true,
+    updateInfo: { version: '0.6.1' }
+  })
+  const third = await harness.controller.checkForUpdates()
+  assert.equal(third.phase, 'available')
+  assert.equal(third.availableVersion, '0.6.1')
+  assert.equal(harness.updater.checkCalls, 3)
+  harness.controller.dispose()
+})
+
+test('dispose removes only this controller listeners and timers; late callbacks are ignored', async () => {
+  const harness = createHarness({
+    currentVersion: '0.5.0',
+    settings: { autoDownloadUpdates: true }
+  })
+  const external = () => {}
+  harness.updater.on('update-available', external)
+  const before = harness.updater.listenerCount('update-available')
+  assert.ok(before >= 2)
+
+  const pending = deferred()
+  harness.updater.downloadImpl = () => pending.promise
+  harness.updater.emit('update-available', { version: '0.5.1' })
+  assert.equal(harness.controller.getState().phase, 'downloading')
+
+  harness.controller.dispose()
+  assert.equal(harness.updater.listenerCount('update-available'), 1)
+  assert.equal(harness.updater.listeners.get('update-available')[0], external)
+  assert.equal(harness.updater.listenerCount('update-downloaded'), 0)
+
+  pending.resolve([])
+  await Promise.resolve()
+  // Late events after dispose do not mutate state.
+  harness.updater.emit('update-downloaded', { version: '0.5.1' })
+  assert.equal(harness.controller.getState().phase, 'downloading')
+  assert.equal(await harness.controller.checkForUpdates(false).then((s) => s.phase), 'downloading')
+  assert.equal(harness.updater.checkCalls, 0)
 })

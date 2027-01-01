@@ -418,6 +418,138 @@ export type SftpSaveFileResult =
   | { status: 'saved'; size: number; mtime: number }
   | { status: 'conflict'; remoteExists: boolean; remoteSize: number; remoteMtime: number }
 
+/* ---------- SFTP read-only directory compare ---------- */
+
+export type SftpCompareKind = 'file' | 'directory' | 'symlink' | 'special' | 'unknown'
+export type SftpCompareSideStatus = 'present' | 'missing' | 'unknown'
+export type SftpCompareResultKind =
+  | 'name-conflict'
+  | 'type-conflict'
+  | 'attributes-different'
+  | 'only-local'
+  | 'only-remote'
+  | 'attributes-same'
+  | 'common-directory'
+  | 'uncompared'
+
+export type SftpCompareReasonCode =
+  | 'name-case-collision'
+  | 'same-side-collision'
+  | 'size-different'
+  | 'mtime-different'
+  | 'missing-remote'
+  | 'missing-local'
+  | 'content-not-checked'
+  | 'not-recursive'
+  | 'skipped-symlink'
+  | 'special-type'
+  | 'unknown-type'
+  | 'unknown-attributes'
+  | 'unreadable'
+  | 'timeout'
+  | 'limit-depth'
+  | 'limit-entries'
+  | 'limit-bytes'
+  | 'directory-unreadable'
+  | 'directory-changed'
+  | 'invalid-name'
+  | 'invalid-encoding'
+  | 'windows-reserved-name'
+  | 'unrepresentable-name'
+  | 'duplicate-name'
+  | 'index-incomplete'
+
+export interface SftpCompareSideEntry {
+  name: string
+  /** Original absolute path on this side; null when the name cannot form a safe path. */
+  path: string | null
+  /** Original relative path using '/' below the compared root. */
+  relativePath: string
+  kind: SftpCompareKind
+  /** Exact byte size for ordinary files; null when unknown or not applicable. */
+  size: number | null
+  /** Raw modification time in seconds; null when unknown or not applicable. */
+  mtimeSec: number | null
+}
+
+export interface SftpCompareSide {
+  status: SftpCompareSideStatus
+  entries: SftpCompareSideEntry[]
+  reasonCodes: SftpCompareReasonCode[]
+}
+
+export interface SftpCompareRow {
+  id: string
+  result: SftpCompareResultKind
+  /** Stable primary relative path for sorting and display. */
+  relativePath: string
+  /** Every original relative path in this row (conflict groups may contain several). */
+  relativePaths: string[]
+  local: SftpCompareSide
+  remote: SftpCompareSide
+  reasonCodes: SftpCompareReasonCode[]
+}
+
+export interface SftpCompareSummary {
+  total: number
+  differences: number
+  uncompared: number
+  same: number
+  directories: number
+}
+
+export interface SftpCompareScope {
+  sessionId: string
+  sessionName: string
+  localRoot: string
+  remoteRoot: string
+  userHostPort: string
+  recursive: boolean
+  targetFingerprint: string
+}
+
+export interface SftpCompareInput {
+  requestId: string
+  sessionId: string
+  localRoot: string
+  remoteRoot: string
+  recursive: boolean
+  targetFingerprint: string
+}
+
+export interface SftpCompareCancelInput {
+  requestId: string
+}
+
+export interface SftpCompareResult {
+  requestId: string
+  scope: SftpCompareScope
+  /** False when traversal stopped early because of a limit or timeout. */
+  completed: boolean
+  partial: boolean
+  partialReasons: SftpCompareReasonCode[]
+  rows: SftpCompareRow[]
+  summary: SftpCompareSummary
+}
+
+export type SftpCompareErrorCode =
+  | 'cancelled'
+  | 'already-running'
+  | 'duplicate-request'
+  | 'invalid-request'
+  | 'target-invalid'
+  | 'root-unreadable'
+  | 'root-limit'
+  | 'timeout'
+  | 'unknown'
+
+export interface SftpCompareFailure {
+  error: string
+  code: SftpCompareErrorCode
+  side?: 'local' | 'remote'
+  path?: string
+}
+
 /* ---------- App settings ---------- */
 
 export type AppLanguage = 'zh' | 'en'
@@ -498,6 +630,8 @@ export interface UpdateStateSnapshot {
   phase: UpdatePhase
   currentVersion: string
   availableVersion: string | null
+  /** Version whose installer is already downloaded and eligible for install. */
+  downloadedVersion: string | null
   releaseNotes: string | null
   releaseUrl: string | null
   progress: UpdateProgress | null
@@ -516,6 +650,29 @@ export interface UpdateInstallGuard {
   pendingApprovalCount: number
   dirtyRemoteEditor: boolean
 }
+
+export interface UpdateInstallInput {
+  /** Renderer-local unsaved edit state that may not have reached main yet. */
+  dirtyRemoteEditor?: boolean
+}
+
+export interface UpdateInstallConfirmInput extends UpdateInstallInput {
+  requestId: string
+}
+
+export interface UpdateInstallCancelInput {
+  requestId: string
+}
+
+export type UpdateInstallDecision =
+  | { status: 'installing'; version: string }
+  | {
+      status: 'confirmation-required'
+      requestId: string
+      version: string
+      risks: ExitDialogRiskItem[]
+    }
+  | { status: 'stale' }
 
 /** Tasks that keep running after closing a terminal pane/tab. */
 export interface CloseImpactGuard {

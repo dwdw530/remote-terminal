@@ -17,9 +17,9 @@ import type {
   SessionType,
   SshStateEvent,
   TerminalCwdEvent,
-  UpdateInstallGuard,
-  UpdateStateSnapshot,
-  CloseImpactGuard
+  CloseImpactGuard,
+  UpdateInstallDecision,
+  UpdateStateSnapshot
 } from '@shared/types'
 import {
   getFavoriteSessions,
@@ -34,7 +34,7 @@ import {
   type SendSnapshot,
   type SendTargetSnapshot
 } from '@shared/sendGuard'
-import { collectExitRisks } from '@shared/exitRisk'
+import type { ExitRiskItem } from '@shared/exitRisk'
 import { TerminalFontSizeCoordinator } from './terminal/fontSizeCoordinator'
 import {
   TERMINAL_FONT_WHEEL_MAX,
@@ -292,9 +292,12 @@ export default function App(): React.JSX.Element {
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null)
   const [dirtyRemoteEditor, setDirtyRemoteEditor] = useState(false)
   const [installConfirm, setInstallConfirm] = useState<{
-    guard: UpdateInstallGuard
-    dirtyEditor: boolean
+    requestId: string
+    risks: ExitRiskItem[]
   } | null>(null)
+  const installConfirmRef = useRef<{ requestId: string; risks: ExitRiskItem[] } | null>(null)
+  installConfirmRef.current = installConfirm
+  const installRequestBusyRef = useRef(false)
   const [exitDialog, setExitDialog] = useState<ExitDialogRequest | null>(null)
   const exitDialogRef = useRef<ExitDialogRequest | null>(null)
   exitDialogRef.current = exitDialog
@@ -2798,40 +2801,73 @@ export default function App(): React.JSX.Element {
     [showNotice]
   )
 
-  const performInstallUpdate = useCallback(async () => {
-    const res = await window.remoteApi.updateInstall()
-    if (!res.ok) showNotice(res.error, 'error')
-  }, [showNotice])
+  const installOutcome = useCallback(
+    (decision: UpdateInstallDecision): void => {
+      if (decision.status === 'confirmation-required') {
+        setInstallConfirm({ requestId: decision.requestId, risks: decision.risks })
+        return
+      }
+      setInstallConfirm(null)
+      if (decision.status === 'stale') {
+        showNotice(t('更新安装请求已失效，请重新点击安装'), 'error')
+      }
+    },
+    [showNotice]
+  )
 
   const requestInstallUpdate = useCallback(async () => {
+    if (installRequestBusyRef.current) return
+    installRequestBusyRef.current = true
     try {
-      const res = await window.remoteApi.updateGetInstallGuard()
+      const res = await window.remoteApi.updateInstall({ dirtyRemoteEditor })
       if (!res.ok) {
         showNotice(res.error, 'error')
         return
       }
-      const guard = {
-        ...res.data,
-        dirtyRemoteEditor: res.data.dirtyRemoteEditor || dirtyRemoteEditor
-      }
-      if (collectExitRisks(guard).length > 0) {
-        setInstallConfirm({ guard, dirtyEditor: guard.dirtyRemoteEditor })
-        return
-      }
-      await performInstallUpdate()
+      installOutcome(res.data)
     } catch (err) {
       showNotice(err instanceof Error ? err.message : t('重启安装失败'), 'error')
+    } finally {
+      installRequestBusyRef.current = false
     }
-  }, [dirtyRemoteEditor, performInstallUpdate, showNotice])
+  }, [dirtyRemoteEditor, installOutcome, showNotice])
+
+  const confirmInstallUpdate = useCallback(async () => {
+    const current = installConfirmRef.current
+    if (!current || installRequestBusyRef.current) return
+    installRequestBusyRef.current = true
+    // Close the modal right away so a double click cannot submit twice.
+    setInstallConfirm(null)
+    try {
+      const res = await window.remoteApi.updateInstallConfirm({
+        requestId: current.requestId,
+        dirtyRemoteEditor
+      })
+      if (!res.ok) {
+        showNotice(res.error, 'error')
+        return
+      }
+      installOutcome(res.data)
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : t('重启安装失败'), 'error')
+    } finally {
+      installRequestBusyRef.current = false
+    }
+  }, [dirtyRemoteEditor, installOutcome, showNotice])
+
+  const cancelInstallUpdate = useCallback((): void => {
+    const current = installConfirmRef.current
+    if (current) {
+      void window.remoteApi
+        .updateInstallCancel({ requestId: current.requestId })
+        .catch(() => undefined)
+    }
+    setInstallConfirm(null)
+    installRequestBusyRef.current = false
+  }, [])
 
   const currentHostkey = hostkeyQueue[0] ?? null
-  const installRisks = installConfirm
-    ? collectExitRisks({
-        ...installConfirm.guard,
-        dirtyRemoteEditor:
-          installConfirm.guard.dirtyRemoteEditor || installConfirm.dirtyEditor
-      })
-    : []
+  const installRisks = installConfirm?.risks ?? []
 
   async function handleConfirmHostkey(accept: boolean): Promise<void> {
     if (!currentHostkey) return
@@ -2869,6 +2905,13 @@ export default function App(): React.JSX.Element {
   }, [tabs, activeTabId, activeTab, requestClosePane])
 
   const updateAvailableVersion = updateState?.availableVersion ?? null
+  const updateInstallReady = Boolean(
+    updateState &&
+      updateState.mode === 'nsis' &&
+      updateAvailableVersion &&
+      updateState.downloadedVersion === updateAvailableVersion &&
+      (updateState.phase === 'downloaded' || updateState.phase === 'error')
+  )
   const ignoredUpdate = Boolean(
     updateAvailableVersion && settings.ignoredUpdateVersion === updateAvailableVersion
   )
@@ -2880,7 +2923,7 @@ export default function App(): React.JSX.Element {
       updateAvailableVersion &&
       !ignoredUpdate &&
       !bannerDismissed &&
-      (updateState.phase === 'downloaded' ||
+      (updateInstallReady ||
         (updateState.phase === 'available' && updateState.mode === 'portable') ||
         (updateState.phase === 'available' &&
           updateState.mode === 'nsis' &&
@@ -3158,14 +3201,14 @@ export default function App(): React.JSX.Element {
           <div className="update-banner" role="status">
             <span className="update-banner-dot" />
             <span className="update-banner-text">
-              {updateState.phase === 'downloaded'
+              {updateInstallReady
                 ? t('新版本 v{version} 已下载就绪，重启后完成更新', { version: updateAvailableVersion })
                 : updateState.mode === 'portable'
                   ? t('发现新版本 v{version}（便携版需手动下载）', { version: updateAvailableVersion })
                   : t('发现新版本 v{version}', { version: updateAvailableVersion })}
             </span>
             <div className="update-banner-actions">
-              {updateState.phase === 'downloaded' && (
+              {updateInstallReady && (
                 <>
                   <button
                     type="button"
@@ -4080,14 +4123,24 @@ export default function App(): React.JSX.Element {
                     )}
                     {updateState.phase === 'error' && updateState.availableVersion && (
                       <>
-                        {updateState.mode === 'nsis' && (
+                        {updateInstallReady ? (
                           <button
                             type="button"
                             className="btn-primary btn-xs"
-                            onClick={() => void handleDownloadUpdate()}
+                            onClick={() => void requestInstallUpdate()}
                           >
-                            {t('重试下载')}
+                            {t('重启并安装')}
                           </button>
+                        ) : (
+                          updateState.mode === 'nsis' && (
+                            <button
+                              type="button"
+                              className="btn-primary btn-xs"
+                              onClick={() => void handleDownloadUpdate()}
+                            >
+                              {t('重试下载')}
+                            </button>
+                          )
                         )}
                         <button
                           type="button"
@@ -4204,11 +4257,7 @@ export default function App(): React.JSX.Element {
               <p className="update-confirm-warn">{t('重启安装会中断以上任务，是否继续？')}</p>
             </div>
             <div className="modal-actions">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setInstallConfirm(null)}
-              >
+              <button type="button" className="btn-ghost" onClick={cancelInstallUpdate}>
                 {t('取消')}
               </button>
               <button
@@ -4216,7 +4265,7 @@ export default function App(): React.JSX.Element {
                 className="btn-ghost"
                 data-testid="install-confirm-return"
                 onClick={() => {
-                  setInstallConfirm(null)
+                  cancelInstallUpdate()
                   handleFocusLoss()
                 }}
               >
@@ -4226,8 +4275,7 @@ export default function App(): React.JSX.Element {
                 type="button"
                 className="btn-primary"
                 onClick={() => {
-                  setInstallConfirm(null)
-                  void performInstallUpdate()
+                  void confirmInstallUpdate()
                 }}
               >
                 {t('确认重启安装')}

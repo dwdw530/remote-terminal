@@ -14,6 +14,7 @@ import os from 'os'
 import path from 'path'
 import { IPC, IPC_EVENTS, IPC_SEND } from '@shared/ipc'
 import {
+  getSession,
   listSessions,
   saveSession,
   deleteSession,
@@ -49,6 +50,9 @@ import { terminalManager, terminalLogManager } from '../ssh/shell'
 import { sftpManager } from '../sftp/manager'
 import { listLocal, pickLocalPaths } from '../sftp/local'
 import { sftpConnection } from '../sftp/connection'
+import { SftpCompareManager } from '../sftp/compareManager'
+import { SftpCompareFatalError } from '../sftp/compareEngine'
+import { bookmarkTargetFingerprint } from '../../shared/sftpTargets'
 import { BookmarkDirectoryError, openSftpBookmark } from '../sftp/bookmarkNavigation'
 import {
   countBookmarks,
@@ -107,6 +111,7 @@ import type { MonitorManager } from '../monitor/manager'
 import type { McpController } from '../mcp'
 import type { AppearanceController } from '../appearance'
 import { acknowledgeExitDialog, getInstallGuard, respondExitDialog, setMainUiState } from '../exitGuard'
+import { UpdateInstallCoordinator } from '../updateInstall'
 import type {
   AiContextCaptureInput,
   AiRunEvent,
@@ -145,6 +150,7 @@ import type {
 import type { ExecInput, HostkeyRequest, MonitorSnapshot, NegotiatedInfo } from '@shared/types'
 
 type Handler = (payload: unknown) => unknown | Promise<unknown>
+type EventHandler = (payload: unknown, event: IpcMainInvokeEvent) => unknown | Promise<unknown>
 
 function isTrustedSender(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
   const win = BrowserWindow.fromWebContents(event.sender)
@@ -506,7 +512,8 @@ export function registerIpc(
   portForwardManager: PortForwardManager,
   mcpController: McpController,
   rdpLauncher: RdpLauncherService,
-  appearanceController: AppearanceController
+  appearanceController: AppearanceController,
+  installConfirmTtlMs?: number
 ): void {
   updater.subscribe((state) => {
     broadcast(IPC_EVENTS.updateState, state)
@@ -554,6 +561,49 @@ export function registerIpc(
     broadcast(IPC_EVENTS.mcpStatus, status)
   })
 
+  const installCoordinator = new UpdateInstallCoordinator({
+    getGuard: () => getInstallGuard(),
+    getInstallCandidateVersion: () => updater.getInstallCandidateVersion(),
+    install: () => updater.installUpdate(),
+    confirmationTtlMs: installConfirmTtlMs
+  })
+  const compareManager = new SftpCompareManager({
+    pool: sshPool,
+    connection: sftpConnection,
+    getSessionInfo: (sessionId) => {
+      const session = getSession(sessionId)
+      if (!session) return null
+      return {
+        id: session.id,
+        name: session.name,
+        host: session.host,
+        port: session.port,
+        username: session.username,
+        type: session.type,
+        targetFingerprint: bookmarkTargetFingerprint(session)
+      }
+    }
+  })
+  app.once('before-quit', () => compareManager.cancelAll())
+  const ownerOf = (event: IpcMainInvokeEvent): number => event.sender.id
+  const eventHandlers: Record<string, EventHandler> = {
+    [IPC.updateInstall]: (payload, event) => {
+      const dirty =
+        typeof payload === 'object' &&
+        payload !== null &&
+        'dirtyRemoteEditor' in payload &&
+        payload.dirtyRemoteEditor === true
+      return installCoordinator.request({ dirtyRemoteEditor: dirty }, ownerOf(event))
+    },
+    [IPC.updateInstallConfirm]: (payload, event) =>
+      installCoordinator.confirm(payload, ownerOf(event)),
+    [IPC.updateInstallCancel]: (payload, event) =>
+      installCoordinator.cancel(payload, ownerOf(event)),
+    [IPC.sftpCompareDirectories]: (payload, event) =>
+      compareManager.start(payload, ownerOf(event)),
+    [IPC.sftpCancelCompare]: (payload, event) =>
+      compareManager.cancel(payload, ownerOf(event))
+  }
   const handlers: Record<string, Handler> = {
     [IPC.sessionList]: () => listSessions(),
     [IPC.sessionSave]: (payload) => saveSession(validateSessionInput(payload)),
@@ -1097,10 +1147,6 @@ export function registerIpc(
     [IPC.updateCheck]: () => updater.checkForUpdates(false),
     [IPC.updateDownload]: () => updater.downloadUpdate(),
     [IPC.updateGetInstallGuard]: () => getInstallGuard(),
-    [IPC.updateInstall]: () => {
-      updater.installUpdate()
-      return true
-    },
     [IPC.updateIgnoreVersion]: (payload) => {
       if (payload !== null) {
         if (typeof payload !== 'string') throw new Error('无效的版本号')
@@ -1120,6 +1166,40 @@ export function registerIpc(
     }
   }
 
+  const watchRenderer = (contents: { id: number; on: Function; once: Function }): void => {
+    // Pending confirmations and active compares belong to one renderer
+    // document. Reload or destroy invalidates them so old work cannot leak.
+    const invalidate = (): void => {
+      installCoordinator.invalidateSender(contents.id)
+      compareManager.invalidateSender(contents.id)
+    }
+    contents.on('did-start-loading', invalidate)
+    contents.once('destroyed', invalidate)
+  }
+  for (const win of BrowserWindow.getAllWindows()) watchRenderer(win.webContents)
+  app.on('web-contents-created', (_event, contents) => watchRenderer(contents))
+  for (const [channel, handler] of Object.entries(eventHandlers)) {
+    ipcMain.handle(channel, async (event, payload: unknown) => {
+      if (!isTrustedSender(event)) {
+        return { ok: false, error: tr('拒绝来自未知来源的 IPC 调用') }
+      }
+      try {
+        return { ok: true, data: await handler(payload, event) }
+      } catch (err) {
+        if (err instanceof SftpCompareFatalError) {
+          return {
+            ok: false,
+            error: tr(err.message),
+            code: err.code,
+            side: err.side,
+            path: err.path
+          }
+        }
+        const message = err instanceof Error ? err.message : '未知错误'
+        return { ok: false, error: tr(message) }
+      }
+    })
+  }
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, async (event, payload: unknown) => {
       if (!isTrustedSender(event)) {

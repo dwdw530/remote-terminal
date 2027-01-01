@@ -404,6 +404,16 @@ const EN: Record<string, string> = {
   '更新检查失败': 'Update check failed',
   '下载更新失败': 'Failed to download update',
   '重启安装失败': 'Failed to restart and install',
+  '无效的安装确认请求': 'Invalid install confirmation request',
+  '更新安装请求已失效，请重新点击安装':
+    'The install request has expired; click install again',
+  '无法确认安装风险，请稍后重试': 'Unable to check install risks; try again later',
+  '数据库升级失败': 'Database upgrade failed',
+  '无法读取数据库版本信息': 'Unable to read database version information',
+  '数据库无法安全打开，程序已停止启动。':
+    'The database cannot be opened safely; startup has stopped.',
+  '请保留数据目录，不要删除数据库文件。':
+    'Keep the data folder and do not delete the database file.',
   '无法获取最新版本': 'Failed to fetch the latest version',
 
   // RDP / security / sessions
@@ -634,6 +644,21 @@ const EN: Record<string, string> = {
   '无效的验收状态筛选': 'Invalid verification status filter',
   '无效的任务记录分页参数': 'Invalid task record pagination parameters',
   '无效的任务详情参数': 'Invalid task detail parameters',
+  '无效的目录比较参数': 'Invalid directory comparison parameters',
+  '重复的比较请求 ID': 'Duplicate directory comparison request ID',
+  '已有目录比较正在进行，请先停止当前比较':
+    'A directory comparison is already running; stop it first',
+  '目录目标已失效，请重新选择实际目录':
+    'The directory target is no longer valid; choose a real directory again',
+  '连接已断开或已重连，请重新连接并核对两侧目录':
+    'The connection was lost or reconnected; reconnect and verify both directories',
+  '比较已取消': 'Comparison cancelled',
+  '目录比较失败，请重试': 'Directory comparison failed; please try again',
+  '根目录条目或结果过大，请缩小范围后重试':
+    'The root directory entries or result are too large; narrow the scope and try again',
+  '读取超时，请缩小范围后重试': 'Read timed out; narrow the scope and try again',
+  '无法读取根目录，请检查权限后重试':
+    'Cannot read the root directory; check permissions and try again',
 }
 
 interface PatternRule {

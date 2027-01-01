@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Remote Terminal · SFTP 目录比较交互原型</title>
+<style>
+:root{color-scheme:dark;--bg:#090c10;--surface:#0f141b;--elev:#151c26;--field:#0a0e14;--line:#283448;--ink:#e2e8f0;--dim:#9aaec6;--accent:#38bdf8;--tint:#112b3d;--warn:#fcd34d;--danger:#fca5a5;--remote:#c4b5fd;--ok:#60dfa1;--on:#052130;--mono:"Cascadia Mono",Consolas,monospace}
+:root.light{color-scheme:light;--bg:#e7eef5;--surface:#fff;--elev:#f2f6fa;--field:#fff;--line:#cad7e4;--ink:#1b2a3d;--dim:#4b6078;--accent:#006faa;--tint:#e4f3fc;--warn:#905400;--danger:#af252e;--remote:#6244ba;--ok:#18743f;--on:white}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;display:flex;flex-direction:column;align-items:center;height:100dvh;padding:0 18px 18px}
+button,input,select{font:inherit;color:inherit}
+button,select,label{cursor:pointer}
+button,select,.search{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:32px;border:1px solid var(--line);border-radius:5px;background:var(--surface);padding:4px 11px}
+button:hover,select:hover{background:var(--elev);border-color:var(--accent)}
+button:focus-visible,select:focus-visible,input:focus-visible,.search:focus-within,.scroll:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+button:disabled,select:disabled{cursor:default;opacity:.55}
+svg{vertical-align:middle;width:1.2em;height:1.2em;flex:none;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+.mono,code{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.demo,main{width:min(1110px,100%)}
+.demo,header,.scope,.tools,footer,.source b,.file,.count{display:flex;align-items:center;gap:10px}
+.demo{min-height:54px;flex-wrap:wrap;padding:6px 0;color:var(--dim);font-size:.92em}
+.demo strong{font-weight:600;color:var(--ink)}.push{margin-left:auto}
+.demo select,.demo button{min-height:28px;padding:2px 8px}
+main{min-height:0;max-height:810px;flex:1;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 40px #0002;overflow:hidden}
+header{padding:14px 20px 10px;flex-wrap:wrap}
+h1{font-size:1.32em;letter-spacing:.035em;margin:0}
+header>svg{color:var(--accent);width:22px;height:22px}
+.readonly{font-size:.86em;color:var(--dim);display:inline-flex;align-items:center;gap:5px}
+.close{padding:6px;border:none}
+.targets,.pair{display:grid;grid-template-columns:1fr 1fr}
+.targets{margin:0 20px;border:1px solid var(--line);background:var(--elev);border-radius:6px}
+.source{min-width:0;padding:10px 14px}.source+.source{border-left:1px solid var(--line)}
+.source b{font-size:.92em;color:var(--accent);gap:6px;font-weight:600}
+.source.remote b{color:var(--remote)}
+.source code{display:block;margin-top:3px;overflow-wrap:anywhere;font-size:1.04em}
+.scope,.tools{padding:10px 20px;flex-wrap:wrap}
+.scope{border-bottom:1px solid var(--line)}
+.scope label{display:inline-flex;align-items:center;gap:6px}
+input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px;margin:0}
+.sub,small{font-size:.9em;color:var(--dim)}
+.run{color:var(--on);background:var(--accent);border-color:var(--accent);font-weight:600;min-width:7.5em}
+.run:hover{background:var(--accent);filter:brightness(1.1)}
+.run.busy{color:var(--ink);background:var(--elev);border-color:var(--line)}
+.count{font-variant-numeric:tabular-nums;font-weight:600}
+.count span{font-weight:400}
+.status{padding:8px 20px;border-bottom:1px solid var(--line);font-size:.93em;background:var(--elev);color:var(--warn)}
+.tools{gap:8px}.tools select{max-width:100%}
+.search{justify-content:flex-start;background:var(--field);color:var(--dim);min-width:0;flex:0 1 235px}
+.search input{border:none;outline:0;background:transparent;min-width:0;width:100%;color:var(--ink)}
+.search input::placeholder{color:var(--dim)}
+.scroll{min-height:0;flex:1;overflow:auto;scrollbar-gutter:stable;scroll-padding-top:3em}
+table{border-collapse:separate;border-spacing:0;width:100%;table-layout:fixed;font-size:.97em}
+thead{position:sticky;top:0;z-index:1}
+th{background:var(--elev);font-weight:500;color:var(--dim);font-size:.92em;text-align:left;padding:7px 10px;border-block:1px solid var(--line)}
+th:first-child{padding-left:20px;width:33%}th:nth-child(2){width:18%}
+td{border-bottom:1px solid var(--line);padding:7px 10px;overflow-wrap:anywhere;vertical-align:middle}
+tr[data-id]{cursor:pointer}tr[data-id]:hover{background:var(--elev)}
+tr.expanded{background:var(--tint);box-shadow:inset 3px 0 var(--accent)}
+td:first-child{padding-left:14px}
+.file{background:none;border:0;padding:4px;gap:7px;text-align:left;width:100%;justify-content:flex-start;font:.99em var(--mono)}
+.file span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file svg{color:var(--dim)}.file .icon-folder{color:var(--warn)}
+.file svg:first-child{width:13px}
+.expanded .file svg:first-child{transform:rotate(90deg);color:var(--accent)}
+.kind{font-weight:500;display:inline-flex;align-items:center;gap:6px}
+.diff{color:var(--warn)}.local{color:var(--accent)}.far{color:var(--remote)}.conflict{color:var(--danger)}.skip,.same{color:var(--dim)}
+.data{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:.99em}
+.data small{display:block;line-height:1.45}
+.details td{padding:12px 24px 15px 45px;background:var(--elev)}
+.pair{gap:16px;margin-top:9px}.pair div{min-width:0}
+.pair code,.pair small{display:block;margin-top:4px;overflow-wrap:anywhere}
+.blank{display:grid;place-content:center;text-align:center;min-height:100%;padding:20px;color:var(--dim);gap:10px}
+.blank strong{color:var(--ink);font-size:1.15em}.blank button{justify-self:center}
+footer{border-top:1px solid var(--line);padding:10px 20px;color:var(--dim);font-size:.91em;flex-wrap:wrap}
+footer strong{color:var(--ink)}
+#again{margin:auto}
+@media(max-width:960px),(max-height:700px){
+  body{padding:0 8px 8px}.demo{min-height:40px}
+  header,.scope,.tools,footer{padding:6px 12px}.targets{margin:0 12px}
+  .source{padding:6px 10px}.scope .sub{display:none}
+  td{padding:6px 7px}th:first-child{width:30%}th:nth-child(2){width:18%}
+  .count{font-size:.95em}.tools .search{flex:0 1 190px}
+}
+@media(max-width:740px){
+  body{padding:0 4px 4px;font-size:13px}
+  .demo strong,.demo>.sub{display:none}header{padding:5px 10px}
+  .source b{flex-wrap:wrap}.targets{margin:0 8px}.scope{gap:6px}
+  .count{width:100%}.tools{gap:5px}.tools select{margin:0}.tools .search{flex:1}
+  .scroll{min-height:160px;scroll-padding-top:0}main{overflow:auto}table,tbody,td{display:block}
+  tr[data-id]{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  thead{display:none}td:first-child{padding:4px 6px}td:nth-child(2){text-align:right;padding-top:10px}
+  td:nth-child(-n+2){border:0}td:nth-child(n+3)::before{content:attr(data-side) "  ";color:var(--dim)}
+  .details{display:block}.details td{padding:12px}.pair{grid-template-columns:1fr;gap:8px}
+  footer{gap:4px}
+}
+</style>
+</head>
+<body>
+<div class="demo">
+  <strong class="mono">Remote Terminal</strong><span class="sub">/　SFTP 交互原型 · 示例数据</span>
+  <select id="example" class="push" aria-label="演示场景">
+    <option value="done">差异结果</option><option value="ready">开始前</option>
+    <option value="partial">部分不可读</option><option value="same">无属性差异</option>
+    <option value="failed">根目录失败</option><option value="stale">会话已断开</option>
+  </select>
+  <button id="theme">浅色</button>
+</div>
+<button id="again" hidden>目录比较</button>
+<main aria-labelledby="title">
+  <header>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="8" height="16" rx="1.5"/><rect x="14" y="4" width="8" height="16" rx="1.5"/><path d="M5 9h2m-2 4h2m10-4h2m-2 7h2"/></svg>
+    <h1 id="title">目录比较</h1>
+    <span class="readonly"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>只读预览</span>
+    <button class="close push" aria-label="关闭目录比较" title="关闭 (Esc)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+  </header>
+  <div class="targets">
+    <div class="source"><b><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>本地</b><code>D:\work\atlas</code></div>
+    <div class="source remote"><b><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6h1m-1 11h1"/></svg>远端 · 测试站点　ops@lab.example:22</b><code>/srv/atlas</code></div>
+  </div>
+  <div class="scope">
+    <label><input id="recursive" type="checkbox">包含双方共有的子目录</label>
+    <span class="sub">只比较名称、类型、大小和修改时间，不读取文件内容。</span>
+    <button class="run push" id="run">重新比较</button>
+  </div>
+  <div id="notice" class="status" role="status" hidden></div>
+  <div class="tools">
+    <div class="count" id="summary" aria-live="polite"></div>
+    <select class="push" id="filter" aria-label="筛选结果"></select>
+    <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><input id="search" type="search" placeholder="搜索相对路径" aria-label="搜索相对路径"></label>
+  </div>
+  <div class="scroll" tabindex="0" aria-label="比较结果">
+    <table aria-label="两侧文件属性">
+      <thead><tr><th>相对路径</th><th>比较结果</th><th>本地 · 大小 / 修改时间</th><th>远端 · 大小 / 修改时间</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="blank" role="status" hidden></div>
+  </div>
+  <footer><span id="shown" aria-live="polite"></span><span class="push">修改时间按秒比较 · 未校验文件内容</span></footer>
+</main>
+<script>
+const $ = s => document.querySelector(s)
+const run = $('#run'), filter = $('#filter'), search = $('#search'), recursive = $('#recursive')
+const groups = {focus:'需关注',all:'全部',diff:'属性不同',local:'仅本地',far:'仅远端',conflict:'冲突',skip:'未比较',same:'属性相同 / 共有目录'}
+const icons = {
+  diff:'M5 8h14M5 16h14M15 4 9 20',local:'M4 12h16M9 7l-5 5 5 5',far:'M4 12h16m-5-5 5 5-5 5',
+  conflict:'M12 3 2 21h20L12 3Zm0 6v5m0 3v.5',skip:'M4 4l16 16M9 3H3v6m12 12h6v-6',
+  same:'M5 9h14M5 15h14',next:'M9 5l7 7-7 7',file:'M5 2h9l5 5v15H5ZM14 2v6h5M9 13h6m-6 4h5',
+  folder:'M2 6V4h8l2 3h10v13H2ZM2 10h20',refresh:'M20 5v6h-6M4 19v-6h6M5 8a8 8 0 0 1 15 3M4 13a8 8 0 0 0 15 3',
+  stop:'M6 6h12v12H6Z'
+}
+function icon(id){return '<svg class="icon-'+id+'" viewBox="0 0 24 24" aria-hidden="true"><path d="'+icons[id]+'"/></svg>'}
+const dir = '目录', link = '符号链接'
+const samples = [
+  ['settings.toml','diff',[2496,'10:18:04'],[2048,'09:32:17'],'大小相差 448 字节，修改时间也不同。'],
+  ['manifest.json','diff',[1350,'10:14:20'],[1350,'09:02:55'],'仅修改时间不同。两份文件大小相同，无法据此判断内容。'],
+  ['release-notes.md','local',[3850,'10:12:40'],null,'远端目录已完整列出，未找到同名条目。'],
+  ['worker.log','far',null,[218480,'10:18:11'],'本地目录已完整列出，未找到同名条目。'],
+  ['cache','conflict',dir,[64,'09:44:10'],'同名条目的类型不同，未进入该目录。','类型冲突'],
+  ['Build.txt','conflict',[120,'08:14:12'],[120,'08:14:12'],'两侧名称仅大小写不同，在 Windows 上可能指向同一路径。未自动配对。','名称冲突','build.txt'],
+  ['current','skip',link,link,'比较跳过符号链接，未读取链接目标。','跳过链接'],
+  ['public','same',dir,dir,'两侧都有此目录。子项比较范围由上方选项决定。','共有目录'],
+  ['README.md','same',[1258,'08:12:12'],[1258,'08:12:12'],'大小与秒级修改时间相同，未校验内容。','属性相同'],
+  ['public/index.html','diff',[8408,'10:15:12'],[8108,'08:02:01'],'大小相差 300 字节，修改时间也不同。'],
+  ['public/logo.svg','local',[796,'10:11:57'],null,'远端目录已完整列出，未找到同名条目。'],
+  ['public/app.css','same',[9320,'09:25:48'],[9320,'09:25:48'],'大小与秒级修改时间相同，未校验内容。','属性相同']
+]
+let stage='done', scene='done', opened=-1, timer
+function value(v,full=false){
+  if(v===null)return full?'未找到':'—'
+  if(typeof v==='string')return v
+  const size=full?v[0].toLocaleString('zh-CN')+' 字节':v[0]<1024?v[0]+' B':(v[0]/1024).toFixed(2)+' KiB'
+  return size+'<small>'+(full?'2026-12-30 ':'12-30 ')+v[1]+(full?' UTC+08:00':'')+'</small>'
+}
+function detail(row){
+  return '<tr class="details"><td colspan="4">'+row[4]+'<div class="pair">'+['本地','远端'].map((name,i)=>{
+    const path=i?'/srv/atlas/'+(row[6]||row[0]):'D:\\work\\atlas\\'+row[0].replaceAll('/','\\')
+    return '<div><b>'+name+'</b><code>'+path+'</code>'+value(row[i+2],true)+'</div>'
+  }).join('')+'</div></td></tr>'
+}
+function render(){
+  const results=stage==='done',busy=stage==='busy'
+  run.classList.toggle('busy',busy)
+  run.innerHTML=icon(busy?'stop':'refresh')+(busy?'停止比较':results?'重新比较':stage==='failed'?'重试':'开始比较')
+  run.disabled=stage==='stale'
+  recursive.disabled=busy||stage==='stale'
+  $('.tools').hidden=!results
+  $('#notice').hidden=!(results&&scene==='partial')
+  $('#notice').textContent=$('#notice').hidden?'':'部分结果 · 远端 private 目录无读取权限，该目录下的条目未参与比较。'
+  const blank=$('.blank')
+  blank.hidden=false
+  $('table').hidden=true
+  $('#rows').replaceChildren()
+  $('#shown').textContent=recursive.checked?'包含共有子目录':'仅当前层'
+  if(!results){
+    const prompt={ready:['核对两侧目录后开始','只读取目录和属性，不传输或修改文件。'],busy:['正在比较…','正在读取两侧目录，可以随时停止。'],stopped:['已停止比较','本次结果已丢弃。'],failed:['无法读取远端根目录','请检查 /srv/atlas 的读取权限后重试。'],stale:['连接已断开','请关闭此窗口，重新连接并确认两侧目录。']}[stage]
+    blank.innerHTML='<strong>'+prompt[0]+'</strong>'+prompt[1]
+    return
+  }
+  let list=samples.filter(r=>recursive.checked||!r[0].includes('/'))
+  if(scene==='same')list=list.filter(r=>r[1]==='same')
+  if(scene==='partial')list=list.concat([['private','skip',dir,dir,'远端目录无读取权限，子项未参与比较。','无法读取']])
+  const match=(r,k)=>k==='all'||(k==='focus'?r[1]!=='same':r[1]===k)
+  const count=k=>list.filter(r=>match(r,k)).length
+  const problems=count('skip'),changes=count('focus')-problems
+  $('#summary').innerHTML=changes+' 项差异 <span class="sub">· '+problems+' 项未比较 · 共 '+list.length+' 项</span>'
+  const chosen=filter.value||'focus'
+  filter.replaceChildren(...Object.entries(groups).map(([k,v])=>new Option(v+'  '+count(k),k)))
+  filter.value=chosen
+  const query=search.value.toLowerCase()
+  const visible=list.filter(r=>match(r,chosen)&&r[0].toLowerCase().includes(query))
+  $('#shown').textContent+=' · 显示 '+visible.length+' / '+list.length+' 项'
+  if(!visible.length){
+    const empty=chosen==='focus'&&!query&&!count('focus')
+    blank.innerHTML='<strong>'+(empty?'未发现属性差异':'没有匹配的条目')+'</strong><button id="reset">查看全部</button>'
+    $('#reset').onclick=()=>{filter.value='all';search.value='';redraw();filter.focus()}
+    return
+  }
+  blank.hidden=true
+  $('table').hidden=false
+  $('#rows').innerHTML=visible.map(r=>{
+    const i=list.indexOf(r),[localName,k,a,b,,,remoteName]=r,open=i===opened
+    const name=remoteName?localName+' ↔ '+remoteName:localName
+    return '<tr data-id="'+i+'" class="'+(open?'expanded':'')+'"><td><button type="button" class="file" aria-expanded="'+open+'">'+icon('next')+icon(a===dir||b===dir?'folder':'file')+'<span>'+name+'</span></button></td><td><span class="kind '+k+'">'+icon(k)+(r[5]||groups[k])+'</span></td><td class="data" data-side="本地">'+value(a)+'</td><td class="data" data-side="远端">'+value(b)+'</td></tr>'+(open?detail(r):'')
+  }).join('')
+}
+function redraw(){opened=-1;$('.scroll').scrollTop=0;render()}
+function reset(){clearTimeout(timer);search.value='';filter.value='focus';redraw()}
+function toggleRow(i){
+  opened=opened===i?-1:i
+  render()
+  const button=$('tr[data-id="'+i+'"] .file')
+  button.focus({preventScroll:true})
+  if(opened!==-1)$('.details').scrollIntoView({block:'nearest'})
+  button.scrollIntoView({block:'nearest'})
+}
+$('#rows').onclick=e=>{const tr=e.target.closest('tr[data-id]');if(tr)toggleRow(Number(tr.dataset.id))}
+filter.onchange=redraw
+search.oninput=redraw
+recursive.onchange=()=>{
+  if(scene==='partial'&&!recursive.checked)scene='done'
+  stage='ready';$('#example').value='ready';reset()
+}
+run.onclick=()=>{
+  if(stage==='busy'){stage='stopped';reset();return}
+  if(stage==='failed'||scene==='ready')scene='done'
+  stage='busy';reset()
+  timer=setTimeout(()=>{stage='done';$('#example').value=scene;render()},950)
+}
+$('#example').onchange=e=>{
+  scene=e.target.value
+  stage=['ready','failed','stale'].includes(scene)?scene:'done'
+  recursive.checked=scene==='partial'
+  $('main').hidden=false;$('#again').hidden=true;reset()
+}
+$('#theme').onclick=()=>{$('#theme').textContent=document.documentElement.classList.toggle('light')?'深色':'浅色'}
+$('.close').onclick=()=>{clearTimeout(timer);$('main').hidden=true;$('#again').hidden=false;$('#again').focus()}
+$('#again').onclick=()=>{$('#example').value='ready';$('#example').onchange({target:$('#example')});run.focus()}
+document.addEventListener('keydown',e=>{
+  if(e.isComposing||e.key!=='Escape'||$('main').hidden||e.target===$('#example'))return
+  e.preventDefault()
+  if(stage==='busy')run.click()
+  else if(opened!==-1)toggleRow(opened)
+  else if(search.value){search.value='';redraw();search.focus()}
+  else $('.close').click()
+})
+render()
+</script>
+</body>
+</html>

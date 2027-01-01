@@ -33,6 +33,7 @@ interface PoolEntry {
   pending?: PendingHostKey
   jumpParentSessionId: string | null
   parentRefHeld: boolean
+  parentRelease?: (() => void) | null
   proxySocket: Socket | null
   tunnelStream: ClientChannel | null
   settled: boolean
@@ -121,9 +122,31 @@ export class SshPool extends EventEmitter {
    * Concurrent callers for the same session share the in-flight connection attempt.
    */
   async acquire(sessionId: string): Promise<Client> {
+    return (await this.acquireEntry(sessionId)).client
+  }
+
+  /**
+   * Acquires a connection and binds the returned release function to that exact
+   * connection generation. A late release from an old channel can never drop a
+   * replacement connection's reference.
+   */
+  async acquireLease(sessionId: string): Promise<{ client: Client; release: () => void }> {
+    const entry = await this.acquireEntry(sessionId)
+    let released = false
+    return {
+      client: entry.client,
+      release: () => {
+        if (released) return
+        released = true
+        this.releaseEntry(sessionId, entry)
+      }
+    }
+  }
+
+  private async acquireEntry(sessionId: string): Promise<PoolEntry> {
     const entry = await this.openConnection(sessionId)
     entry.refs += 1
-    return entry.client
+    return entry
   }
 
   /** Holds an existing connection for a task without ever opening or reconnecting it. */
@@ -135,7 +158,7 @@ export class SshPool extends EventEmitter {
     return () => {
       if (released) return
       released = true
-      if (this.entries.get(sessionId) === entry) this.release(sessionId)
+      this.releaseEntry(sessionId, entry)
     }
   }
 
@@ -338,8 +361,10 @@ export class SshPool extends EventEmitter {
     try {
       let connectConfig: ConnectConfig | null = null
       if (jumpParentId) {
-        const parentClient = await this.acquire(jumpParentId)
+        const parentLease = await this.acquireLease(jumpParentId)
+        const parentClient = parentLease.client
         entry.parentRefHeld = true
+        entry.parentRelease = parentLease.release
         if (settled || this.entries.get(sessionId) !== entry) {
           this.cleanupEntryResources(entry)
         } else {
@@ -412,6 +437,12 @@ export class SshPool extends EventEmitter {
   }
 
   private cleanupEntryResources(entry: PoolEntry): void {
+    if (entry.parentRefHeld && entry.jumpParentSessionId) {
+      entry.parentRefHeld = false
+      const release = entry.parentRelease
+      entry.parentRelease = null
+      release?.()
+    }
     const stream = entry.tunnelStream
     entry.tunnelStream = null
     if (stream) {
@@ -429,11 +460,6 @@ export class SshPool extends EventEmitter {
       } catch {
         // Socket may already be destroyed.
       }
-    }
-    if (entry.parentRefHeld && entry.jumpParentSessionId) {
-      entry.parentRefHeld = false
-      const parentId = entry.jumpParentSessionId
-      this.release(parentId)
     }
   }
 
@@ -506,10 +532,23 @@ export class SshPool extends EventEmitter {
   release(sessionId: string): void {
     const entry = this.entries.get(sessionId)
     if (!entry) return
+    this.releaseEntry(sessionId, entry)
+  }
+
+  /** Decrements only the given connection generation; a stale owner is ignored. */
+  private releaseEntry(sessionId: string, entry: PoolEntry | null): void {
+    if (!entry) return
+    const current = this.entries.get(sessionId)
+    if (current !== entry) return
     entry.refs = Math.max(0, entry.refs - 1)
     if (entry.refs === 0 && !entry.manualHold) {
-      this.disconnect(sessionId)
+      this.disconnectInternalFor(sessionId, entry)
     }
+  }
+
+  private disconnectInternalFor(sessionId: string, entry: PoolEntry): void {
+    if (this.entries.get(sessionId) !== entry) return
+    this.disconnectInternal(sessionId)
   }
 
   status(sessionId: string): ConnectionState {
@@ -582,10 +621,11 @@ export class SshPool extends EventEmitter {
     const controller = new AbortController()
     this.activeExecs.set(execId, { sessionId: input.sessionId, controller })
 
-    let acquired = false
+    let release: (() => void) | null = null
     try {
-      const client = await this.acquire(input.sessionId)
-      acquired = true
+      const lease = await this.acquireLease(input.sessionId)
+      const client = lease.client
+      release = lease.release
 
       if (controller.signal.aborted) {
         return {
@@ -614,7 +654,7 @@ export class SshPool extends EventEmitter {
       })
     } finally {
       this.activeExecs.delete(execId)
-      if (acquired) this.release(input.sessionId)
+      release?.()
     }
   }
 

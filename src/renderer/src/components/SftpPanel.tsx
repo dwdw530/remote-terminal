@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { changedSftpTargets } from '@shared/sftpTargets'
+import { bookmarkTargetFingerprint, changedSftpTargets } from '@shared/sftpTargets'
 import type {
   ConflictAction,
   ConflictPolicy,
@@ -13,6 +13,7 @@ import type {
 } from '@shared/types'
 import { SftpFileEditor } from './SftpFileEditor'
 import { SftpBookmarksPanel, type BookmarkOpenOutcome } from './SftpBookmarksPanel'
+import { SftpCompareDialog, type SftpCompareTarget } from './SftpCompareDialog'
 import { PanelResizer } from './PanelResizer'
 import { Icon } from './Icons'
 import {
@@ -620,6 +621,9 @@ export function SftpPanel({
   const [bookmarkOpening, setBookmarkOpening] = useState(false)
   const bookmarkButtonRef = useRef<HTMLButtonElement>(null)
   const remoteListRef = useRef<HTMLDivElement>(null)
+  const localListRef = useRef<HTMLDivElement>(null)
+  const [compareTarget, setCompareTarget] = useState<SftpCompareTarget | null>(null)
+  const compareButtonRef = useRef<HTMLButtonElement>(null)
   const bookmarkOpeningRef = useRef(false)
   const bookmarkSeqRef = useRef(0)
   const [followPaused, setFollowPaused] = useState(false)
@@ -844,6 +848,12 @@ export function SftpPanel({
     setPrompt(null)
     setFollowPaused(false)
   }, [sshSessions, closeBookmarks])
+
+  // Hiding the dock unmounts the compare dialog, which cancels any active
+  // read. The snapshot is dropped so a later reveal starts from fresh roots.
+  useEffect(() => {
+    if (hidden && compareTarget) setCompareTarget(null)
+  }, [hidden, compareTarget])
 
   // A menu request selects once. Subsequent manual choices survive list refreshes and editor close.
   const previousTarget = useRef<typeof menuTarget>(undefined)
@@ -1717,6 +1727,65 @@ export function SftpPanel({
         ? t('请先成功读取当前目录后再打开书签')
         : undefined
 
+  let compareBlockedReason = ''
+  if (!selectedSession) compareBlockedReason = t('请先选择一个 SSH 会话')
+  else if (pendingOnlySelected) compareBlockedReason = t('该窗格待连接，请先点击“连接此窗格”后再比较目录')
+  else if (sessionState !== 'connected') compareBlockedReason = t('会话未连接，请先连接后再比较目录')
+  else if (bookmarkOpening) compareBlockedReason = t('正在打开书签，请稍候再比较目录')
+  else if (bookmarksOpen) compareBlockedReason = t('请先关闭书签或当前弹窗后再比较目录')
+  else if (localLoading || remoteLoading) compareBlockedReason = t('正在读取目录，请等待读取完成后再比较目录')
+  else if (editor || prompt || currentConflict) {
+    compareBlockedReason = t('请先关闭当前编辑、输入或冲突弹窗后再比较目录')
+  } else if (localError) compareBlockedReason = t('请先刷新本地目录')
+  else if (!localListing) compareBlockedReason = t('请先加载本地目录后再比较')
+  else if (remoteError) compareBlockedReason = t('请先刷新远端目录')
+  else if (!remoteListing) compareBlockedReason = t('请先加载远端目录后再比较')
+
+  const compareTargetValid = Boolean(
+    compareTarget &&
+      selectedSession &&
+      selectedSession.id === compareTarget.sessionId &&
+      sessionState === 'connected' &&
+      !pendingOnlySelected &&
+      bookmarkTargetFingerprint(selectedSession) === compareTarget.targetFingerprint &&
+      localListing?.path === compareTarget.localRoot &&
+      remoteListing?.path === compareTarget.remoteRoot
+  )
+
+  const openCompareDialog = (): void => {
+    if (
+      compareBlockedReason ||
+      !selectedSession ||
+      !localListing ||
+      !remoteListing
+    ) {
+      return
+    }
+    setCompareTarget({
+      sessionId: selectedSession.id,
+      sessionName: selectedSession.name,
+      userHostPort: `${selectedSession.username}@${selectedSession.host}:${selectedSession.port}`,
+      localRoot: localListing.path,
+      remoteRoot: remoteListing.path,
+      targetFingerprint: bookmarkTargetFingerprint(selectedSession)
+    })
+    setBookmarksOpen(false)
+  }
+
+  const closeCompareDialog = (): void => {
+    setCompareTarget(null)
+    requestAnimationFrame(() => {
+      const button = compareButtonRef.current
+      if (button && !button.disabled) {
+        button.focus()
+      } else if (localListingRef.current && localListRef.current) {
+        localListRef.current.focus()
+      } else {
+        remoteListRef.current?.focus()
+      }
+    })
+  }
+
   const localDropPaths = (paths: string[], targetDir: string, draggedSide: 'local' | 'remote'): void => {
     if (bookmarkOpening) return
     if (draggedSide === 'remote') void download(paths, targetDir)
@@ -1866,6 +1935,29 @@ export function SftpPanel({
         >
           {t('书签')}
         </button>
+        <span
+          className="sftp-compare-trigger"
+          title={
+            compareBlockedReason ||
+            t('只读比较本地与远端目录的名称、类型、大小和修改时间')
+          }
+        >
+          <button
+            type="button"
+            ref={compareButtonRef}
+            className={`btn-ghost btn-xs${compareTarget ? ' is-active' : ''}`}
+            disabled={Boolean(compareBlockedReason)}
+            aria-label={
+              compareBlockedReason
+                ? t('目录比较：{reason}', { reason: compareBlockedReason })
+                : t('目录比较')
+            }
+            data-testid="sftp-compare-open"
+            onClick={openCompareDialog}
+          >
+            {t('目录比较')}
+          </button>
+        </span>
         <div className="sftp-actions">
           <button
             type="button"
@@ -1930,6 +2022,7 @@ export function SftpPanel({
       >
         <FileBrowser
           side="local"
+          listFocusRef={localListRef}
           listing={localListing}
           loading={localLoading}
           error={localError}
@@ -2230,6 +2323,15 @@ export function SftpPanel({
           onNotice={notify}
           onDirtyChange={handleEditorDirty}
           onAttachSnippet={editor.detached ? undefined : onAttachFileSnippet}
+        />
+      )}
+
+      {compareTarget && !hidden && (
+        <SftpCompareDialog
+          target={compareTarget}
+          targetValid={compareTargetValid}
+          blockedByOtherModal={Boolean(currentConflict || prompt || editor)}
+          onClose={closeCompareDialog}
         />
       )}
 

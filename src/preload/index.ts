@@ -68,6 +68,9 @@ import type {
   SftpBookmarkOpenResult,
   RdpLaunchInput,
   RdpLaunchResult,
+  SftpCompareErrorCode,
+  SftpCompareInput,
+  SftpCompareResult,
   SftpConflictEvent,
   SftpCreateDirInput,
   SftpDeleteInput,
@@ -95,10 +98,23 @@ import type {
   TransferItem,
   UiStateInput,
   UpdateInstallGuard,
+  UpdateInstallInput,
+  UpdateInstallConfirmInput,
+  UpdateInstallCancelInput,
+  UpdateInstallDecision,
   UpdateStateSnapshot
 } from '@shared/types'
 
 type Result<T> = { ok: true; data: T } | { ok: false; error: string }
+type CompareResult<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false
+      error: string
+      code?: SftpCompareErrorCode
+      side?: 'local' | 'remote'
+      path?: string
+    }
 
 function subscribe<T>(channel: string, listener: (payload: T) => void): () => void {
   const wrapped = (_event: unknown, payload: T): void => listener(payload)
@@ -275,6 +291,10 @@ const api = {
       ipcRenderer.invoke(IPC.sftpReadFile, input),
     saveFile: (input: SftpSaveFileInput): Promise<Result<SftpSaveFileResult>> =>
       ipcRenderer.invoke(IPC.sftpSaveFile, input),
+    compareDirectories: (input: SftpCompareInput): Promise<CompareResult<SftpCompareResult>> =>
+      ipcRenderer.invoke(IPC.sftpCompareDirectories, input),
+    cancelCompare: (requestId: string): Promise<Result<boolean>> =>
+      ipcRenderer.invoke(IPC.sftpCancelCompare, { requestId }),
     onTransfer: (listener: (item: TransferItem) => void): (() => void) =>
       subscribe<TransferItem>(IPC_EVENTS.sftpTransfer, listener),
     onConflict: (listener: (event: SftpConflictEvent) => void): (() => void) =>
@@ -419,7 +439,13 @@ const api = {
   updateDownload: (): Promise<Result<UpdateStateSnapshot>> => ipcRenderer.invoke(IPC.updateDownload),
   updateGetInstallGuard: (): Promise<Result<UpdateInstallGuard>> =>
     ipcRenderer.invoke(IPC.updateGetInstallGuard),
-  updateInstall: (): Promise<Result<boolean>> => ipcRenderer.invoke(IPC.updateInstall),
+  updateInstall: (input?: UpdateInstallInput): Promise<Result<UpdateInstallDecision>> =>
+    ipcRenderer.invoke(IPC.updateInstall, input),
+  updateInstallConfirm: (
+    input: UpdateInstallConfirmInput
+  ): Promise<Result<UpdateInstallDecision>> => ipcRenderer.invoke(IPC.updateInstallConfirm, input),
+  updateInstallCancel: (input: UpdateInstallCancelInput): Promise<Result<boolean>> =>
+    ipcRenderer.invoke(IPC.updateInstallCancel, input),
   updateIgnoreVersion: (version: string | null): Promise<Result<AppSettings>> =>
     ipcRenderer.invoke(IPC.updateIgnoreVersion, version),
   updateOpenReleasePage: (): Promise<Result<boolean>> =>

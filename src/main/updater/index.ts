@@ -68,6 +68,8 @@ export interface UpdaterDependencies {
   fetchLatestRelease?: (owner: string, repo: string) => Promise<LatestReleaseInfo>
   /** Optional localization hook applied to controller-produced error text. */
   translate?: (message: string) => string
+  /** Test-only override for the install-exit fallback timer. */
+  installFallbackMs?: number
 }
 
 function isPlaceholderValue(value: string): boolean {
@@ -178,23 +180,28 @@ export function sanitizeReleaseNotes(input: unknown): string | null {
   return text.length > RELEASE_NOTES_MAX_LENGTH ? text.slice(0, RELEASE_NOTES_MAX_LENGTH) : text
 }
 
-function parseVersion(value: string): { nums: number[]; pre: string } {
-  const clean = value.trim().replace(/^v/i, '').split('+')[0] ?? ''
-  const dashIndex = clean.indexOf('-')
-  const core = dashIndex >= 0 ? clean.slice(0, dashIndex) : clean
-  const pre = dashIndex >= 0 ? clean.slice(dashIndex + 1) : ''
-  const nums = core.split('.').map((part) => {
-    const parsed = Number.parseInt(part, 10)
-    return Number.isFinite(parsed) ? parsed : 0
-  })
-  while (nums.length < 3) nums.push(0)
-  return { nums, pre }
+interface ParsedVersion {
+  nums: number[]
+  pre: string
+  build: string
 }
 
-/** Returns positive when a > b, negative when a < b, 0 when equal. */
-export function compareVersions(a: string, b: string): number {
-  const av = parseVersion(a)
-  const bv = parseVersion(b)
+const VERSION_PATTERN =
+  /^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/i
+
+function parseVersionStrict(value: unknown): ParsedVersion | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 128) return null
+  const match = VERSION_PATTERN.exec(trimmed)
+  if (!match) return null
+  const nums = match[1].split('.').map((part) => Number(part))
+  if (nums.some((num) => !Number.isSafeInteger(num) || num < 0)) return null
+  while (nums.length < 3) nums.push(0)
+  return { nums, pre: match[2] ?? '', build: match[3] ?? '' }
+}
+
+function compareParsedVersions(av: ParsedVersion, bv: ParsedVersion): number {
   for (let i = 0; i < Math.max(av.nums.length, bv.nums.length); i += 1) {
     const diff = (av.nums[i] ?? 0) - (bv.nums[i] ?? 0)
     if (diff !== 0) return diff > 0 ? 1 : -1
@@ -203,6 +210,48 @@ export function compareVersions(a: string, b: string): number {
   if (!av.pre) return 1
   if (!bv.pre) return -1
   return av.pre > bv.pre ? 1 : -1
+}
+
+function canonicalVersion(value: unknown): string | null {
+  const parsed = parseVersionStrict(value)
+  if (!parsed) return null
+  const nums = [...parsed.nums]
+  while (nums.length < 3) nums.push(0)
+  return `${nums.join('.')}${parsed.pre ? `-${parsed.pre}` : ''}${parsed.build ? `+${parsed.build}` : ''}`
+}
+
+function sameVersionIdentity(a: unknown, b: unknown): boolean {
+  const ca = canonicalVersion(a)
+  return ca !== null && ca === canonicalVersion(b)
+}
+
+export type UpdateVersionRelation = 'invalid' | 'older' | 'same' | 'revision' | 'newer'
+
+/**
+ * Shared update candidate classification. Build metadata never increases
+ * precedence; a same-base version with different build metadata is a
+ * "revision" that is only offered for manual download.
+ */
+export function classifyUpdateVersion(candidate: unknown, current: unknown): UpdateVersionRelation {
+  const av = parseVersionStrict(candidate)
+  const bv = parseVersionStrict(current)
+  if (!av || !bv) return 'invalid'
+  const cmp = compareParsedVersions(av, bv)
+  if (cmp > 0) return 'newer'
+  if (cmp < 0) return 'older'
+  return av.build === bv.build ? 'same' : 'revision'
+}
+
+function isUsableCandidate(relation: UpdateVersionRelation): boolean {
+  return relation === 'newer' || relation === 'revision'
+}
+
+/** Returns positive when a > b, negative when a < b, 0 when equal. */
+export function compareVersions(a: string, b: string): number {
+  const av = parseVersionStrict(a)
+  const bv = parseVersionStrict(b)
+  if (!av || !bv) return 0
+  return compareParsedVersions(av, bv)
 }
 
 /** Read-only GitHub Releases latest API lookup used by the portable edition. */
@@ -256,6 +305,9 @@ export class UpdateController {
   private installFallbackTimer: ReturnType<typeof setTimeout> | null = null
   private lastProgressEmit = 0
   private phaseBeforeCheck: UpdatePhase = 'idle'
+  private disposed = false
+  private downloadFlow: { version: string; started: boolean } | null = null
+  private boundUpdaterListeners: Array<{ event: string; listener: (...args: unknown[]) => void }> = []
 
   constructor(deps: UpdaterDependencies) {
     this.deps = deps
@@ -269,6 +321,7 @@ export class UpdateController {
       phase: mode === 'dev' || !configured ? 'unsupported' : 'idle',
       currentVersion: deps.currentVersion,
       availableVersion: null,
+      downloadedVersion: null,
       releaseNotes: null,
       releaseUrl: null,
       progress: null,
@@ -286,20 +339,24 @@ export class UpdateController {
   private bindUpdaterEvents(): void {
     const updater = this.updater
     if (!updater) return
-    updater.on('update-available', (info: UpdaterReleaseInfo) => {
-      this.handleUpdateAvailable(info)
+    const bind = (event: string, listener: (...args: unknown[]) => void): void => {
+      updater.on(event, listener)
+      this.boundUpdaterListeners.push({ event, listener })
+    }
+    bind('update-available', (info: unknown) => {
+      this.handleUpdateAvailable((info ?? {}) as UpdaterReleaseInfo)
     })
-    updater.on('update-not-available', () => {
+    bind('update-not-available', () => {
       this.handleUpdateNotAvailable()
     })
-    updater.on('error', (err: unknown) => {
+    bind('error', (err: unknown) => {
       this.handleUpdaterError(err)
     })
-    updater.on('download-progress', (info: UpdaterProgressInfo) => {
-      this.handleDownloadProgress(info)
+    bind('download-progress', (info: unknown) => {
+      this.handleDownloadProgress((info ?? {}) as UpdaterProgressInfo)
     })
-    updater.on('update-downloaded', (info: UpdaterReleaseInfo) => {
-      this.handleUpdateDownloaded(info)
+    bind('update-downloaded', (info: unknown) => {
+      this.handleUpdateDownloaded((info ?? {}) as UpdaterReleaseInfo)
     })
   }
 
@@ -371,6 +428,7 @@ export class UpdateController {
   }
 
   dispose(): void {
+    this.disposed = true
     if (this.startupTimer) {
       clearTimeout(this.startupTimer)
       this.startupTimer = null
@@ -383,11 +441,29 @@ export class UpdateController {
       clearTimeout(this.installFallbackTimer)
       this.installFallbackTimer = null
     }
+    this.downloadFlow = null
     this.listeners.clear()
+    const updater = this.updater as
+      | (UpdaterAdapter & {
+          off?: (event: string, listener: (...args: unknown[]) => void) => unknown
+          removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown
+        })
+      | null
+    if (updater) {
+      for (const { event, listener } of this.boundUpdaterListeners) {
+        try {
+          if (typeof updater.off === 'function') updater.off(event, listener)
+          else if (typeof updater.removeListener === 'function') updater.removeListener(event, listener)
+        } catch {
+          // Removing our own listener is best-effort.
+        }
+      }
+    }
+    this.boundUpdaterListeners = []
   }
 
   async checkForUpdates(silent = false): Promise<UpdateStateSnapshot> {
-    if (this.state.phase === 'unsupported') return this.getState()
+    if (this.disposed || this.state.phase === 'unsupported') return this.getState()
     if (
       this.state.phase === 'checking' ||
       this.state.phase === 'downloading' ||
@@ -417,25 +493,19 @@ export class UpdateController {
     updater.autoDownload = false
     try {
       const result = await updater.checkForUpdates()
-      if ((this.state.phase as UpdatePhase) === 'checking') {
-        const checkResult = result as {
-          isUpdateAvailable?: boolean
-          updateInfo?: UpdaterReleaseInfo
-        } | null
-        const maybeInfo = checkResult?.updateInfo
-        if (
-          checkResult?.isUpdateAvailable === true &&
-          maybeInfo &&
-          typeof maybeInfo.version === 'string' &&
-          maybeInfo.version &&
-          compareVersions(maybeInfo.version, this.state.currentVersion) > 0
-        ) {
-          this.handleUpdateAvailable(maybeInfo)
-        } else {
-          this.handleUpdateNotAvailable()
-        }
-      }
+      if (this.disposed) return this.getState()
+      const checkResult = result as {
+        isUpdateAvailable?: boolean
+        updateInfo?: UpdaterReleaseInfo
+      } | null
+      const maybeInfo = checkResult?.updateInfo
+      const relation =
+        checkResult?.isUpdateAvailable === true && maybeInfo
+          ? classifyUpdateVersion(maybeInfo?.version, this.state.currentVersion)
+          : 'invalid'
+      this.applyCheckResult(maybeInfo, relation, checkResult?.isUpdateAvailable === false)
     } catch (err) {
+      if (this.disposed) return this.getState()
       if ((this.state.phase as UpdatePhase) === 'checking') {
         this.handleCheckFailure(toErrorMessage(err, '更新检查失败'), silent, previousPhase)
       }
@@ -447,26 +517,34 @@ export class UpdateController {
     silent: boolean,
     previousPhase: UpdatePhase
   ): Promise<UpdateStateSnapshot> {
+    if (this.disposed) return this.getState()
     const fetcher = this.deps.fetchLatestRelease ?? fetchGithubLatestRelease
     try {
       if (!isReleaseRepoConfigured(this.owner, this.repo)) {
         throw new Error('尚未配置发布仓库')
       }
       const latest = await fetcher(this.owner, this.repo)
-      if (!latest || !latest.version) throw new Error('获取最新版本失败')
+      if (this.disposed) return this.getState()
+      if (!latest || typeof latest.version !== 'string' || !latest.version.trim()) {
+        throw new Error('获取最新版本失败')
+      }
+      const latestVersion = latest.version.trim()
+      const relation = classifyUpdateVersion(latestVersion, this.state.currentVersion)
+      if (relation === 'invalid') throw new Error('获取最新版本失败')
       const now = Date.now()
-      if (compareVersions(latest.version, this.state.currentVersion) > 0) {
+      if (isUsableCandidate(relation)) {
         const releaseUrl =
           latest.releaseUrl && isAllowedReleaseUrl(latest.releaseUrl, this.owner, this.repo)
             ? latest.releaseUrl
             : buildReleasePageUrl(
                 this.owner,
                 this.repo,
-                latest.tagName || (latest.version.startsWith('v') ? latest.version : `v${latest.version}`)
+                latest.tagName || (/^v/i.test(latestVersion) ? latestVersion : `v${latestVersion}`)
               )
         this.setState({
           phase: 'available',
-          availableVersion: latest.version,
+          availableVersion: latestVersion,
+          downloadedVersion: null,
           releaseNotes: sanitizeReleaseNotes(latest.releaseNotes),
           releaseUrl,
           progress: null,
@@ -478,6 +556,7 @@ export class UpdateController {
         this.setState({
           phase: 'not-available',
           availableVersion: null,
+          downloadedVersion: null,
           releaseNotes: null,
           releaseUrl: null,
           progress: null,
@@ -487,6 +566,7 @@ export class UpdateController {
         })
       }
     } catch (err) {
+      if (this.disposed) return this.getState()
       this.handleCheckFailure(toErrorMessage(err, '更新检查失败'), silent, previousPhase)
     }
     return this.getState()
@@ -520,6 +600,7 @@ export class UpdateController {
   }
 
   private handleUpdaterError(err: unknown): void {
+    if (this.disposed) return
     const message = toErrorMessage(err, '更新检查失败')
     if (this.state.phase === 'checking') {
       if (this.state.silent) {
@@ -544,6 +625,7 @@ export class UpdateController {
       return
     }
     if (this.state.phase === 'downloading') {
+      this.downloadFlow = null
       this.setState({
         phase: 'error',
         error: this.translate(message),
@@ -552,7 +634,28 @@ export class UpdateController {
       })
       return
     }
-    if (this.state.phase === 'installing' || this.state.phase === 'downloaded') return
+    if (this.state.phase === 'installing') {
+      // Async installer failure: roll back the quit flag and restore the tray
+      // so the user can retry without restarting the application.
+      if (this.installFallbackTimer) {
+        clearTimeout(this.installFallbackTimer)
+        this.installFallbackTimer = null
+      }
+      this.deps.setQuitting(false)
+      try {
+        if (this.deps.getCloseAction() === 'tray') this.deps.ensureTray()
+      } catch {
+        // Restoring the tray is best-effort.
+      }
+      this.setState({
+        phase: 'error',
+        error: this.translate(message),
+        progress: null,
+        lastCheckedAt: Date.now()
+      })
+      return
+    }
+    if (this.state.phase === 'downloaded') return
     if (this.state.silent) {
       this.setState({ error: null })
       return
@@ -564,8 +667,48 @@ export class UpdateController {
     })
   }
 
-  private handleUpdateAvailable(info: UpdaterReleaseInfo): void {
-    if (this.state.mode !== 'nsis') return
+  /**
+   * Applies the trusted return value of the check that just finished. Events
+   * may also arrive while checking, so this method lets a usable result win,
+   * keeps a higher candidate already on offer instead of clearing it, and
+   * always resolves a lingering checking/error phase.
+   */
+  private applyCheckResult(
+    info: UpdaterReleaseInfo | undefined,
+    relation: UpdateVersionRelation,
+    reportedNoUpdate: boolean
+  ): void {
+    if (this.disposed) return
+    // A download or install already started while checking must not be undone.
+    const phase = this.state.phase
+    if (phase === 'downloading' || phase === 'downloaded' || phase === 'installing') return
+
+    if (isUsableCandidate(relation) && info) {
+      this.handleUpdateAvailable(info)
+      if (this.state.phase !== 'checking') return
+      // The returned candidate was refused because a usable candidate is
+      // already on offer (higher or same): restore that offer, never "no update".
+      this.restoreOfferPhase()
+      return
+    }
+
+    // A trusted `isUpdateAvailable: false` from this check is a genuine
+    // no-update result and clears any previously offered candidate.
+    if (reportedNoUpdate) {
+      this.setNotAvailable()
+      return
+    }
+
+    // Missing, malformed, same or older return values are not a reliable
+    // "no update" signal; keep an existing usable candidate and never hang.
+    if (phase === 'checking' || phase === 'error') {
+      this.restoreOfferPhase()
+    }
+  }
+
+  /** Clears candidates after a genuine no-update result, avoiding stuck phases. */
+  private setNotAvailable(): void {
+    if (this.disposed) return
     if (
       this.state.phase === 'downloading' ||
       this.state.phase === 'downloaded' ||
@@ -573,13 +716,109 @@ export class UpdateController {
     ) {
       return
     }
-    const version = typeof info?.version === 'string' ? info.version.trim() : ''
-    if (!version) return
+    this.downloadFlow = null
+    this.setState({
+      phase: 'not-available',
+      availableVersion: null,
+      downloadedVersion: null,
+      releaseNotes: null,
+      releaseUrl: null,
+      progress: null,
+      error: null,
+      lastCheckedAt: Date.now()
+    })
+  }
+
+  /** Restores the phase for the already-valid candidate on offer after a check. */
+  private restoreOfferPhase(): void {
+    const existing = this.state.availableVersion
+    const downloaded = this.state.downloadedVersion
+    if (!existing || !isUsableCandidate(classifyUpdateVersion(existing, this.state.currentVersion))) {
+      this.setNotAvailable()
+      return
+    }
+    if (
+      downloaded &&
+      sameVersionIdentity(downloaded, existing) &&
+      isUsableCandidate(classifyUpdateVersion(downloaded, this.state.currentVersion))
+    ) {
+      // A completed download (for example after a failed install) stays
+      // installable even if a later check returns a lower candidate.
+      this.downloadFlow = null
+      this.setState({
+        phase: 'downloaded',
+        downloadedVersion: downloaded,
+        progress: this.state.progress
+          ? { ...this.state.progress, percent: 100 }
+          : { percent: 100, transferred: 0, total: 0, bytesPerSecond: 0 },
+        error: null,
+        lastCheckedAt: Date.now()
+      })
+      return
+    }
+    const flowActive =
+      this.downloadFlow !== null &&
+      this.downloadFlow.started &&
+      sameVersionIdentity(this.downloadFlow.version, existing)
+    this.setState({
+      phase: flowActive ? 'downloading' : 'available',
+      downloadedVersion: null,
+      progress: null,
+      error: null,
+      lastCheckedAt: Date.now()
+    })
+  }
+
+  private handleUpdateAvailable(info: UpdaterReleaseInfo): void {
+    if (this.disposed || this.state.mode !== 'nsis') return
+    const rawVersion = typeof info?.version === 'string' ? info.version.trim() : ''
+    const relation = classifyUpdateVersion(rawVersion, this.state.currentVersion)
+    if (!isUsableCandidate(relation)) return
+    const version = rawVersion
+    if (
+      this.state.phase === 'downloading' ||
+      this.state.phase === 'downloaded' ||
+      this.state.phase === 'installing'
+    ) {
+      return
+    }
+    if (
+      this.state.phase === 'available' &&
+      this.state.availableVersion &&
+      sameVersionIdentity(this.state.availableVersion, version)
+    ) {
+      // Duplicate notification for the candidate already on offer; do not
+      // reset state or start a second background download.
+      return
+    }
+    if (
+      this.state.downloadedVersion &&
+      sameVersionIdentity(this.state.downloadedVersion, version)
+    ) {
+      // The same version is already downloaded (e.g. after a failed install
+      // retry check); keep it installable instead of downloading again.
+      this.downloadFlow = null
+      this.setState({
+        phase: 'downloaded',
+        availableVersion: version,
+        error: null,
+        lastCheckedAt: Date.now()
+      })
+      return
+    }
+    if (this.state.availableVersion && !sameVersionIdentity(this.state.availableVersion, version)) {
+      const existing = parseVersionStrict(this.state.availableVersion)
+      const incoming = parseVersionStrict(version)
+      if (existing && incoming && compareParsedVersions(incoming, existing) <= 0) {
+        // Never silently replace a higher valid candidate with an older one.
+        return
+      }
+    }
     const releaseNotes = sanitizeReleaseNotes(info?.releaseNotes)
     const releaseUrl = buildReleasePageUrl(
       this.owner,
       this.repo,
-      version.startsWith('v') ? version : `v${version}`
+      /^v/i.test(version) ? version : `v${version}`
     )
     let settings: AppSettings | null = null
     try {
@@ -587,14 +826,22 @@ export class UpdateController {
     } catch {
       settings = null
     }
+    const ignored = Boolean(
+      settings?.ignoredUpdateVersion &&
+        (sameVersionIdentity(version, settings.ignoredUpdateVersion) ||
+          version === settings.ignoredUpdateVersion.trim())
+    )
+    // Same-version revisions stay manual-download only; build metadata never
+    // triggers a background download.
     const shouldAutoDownload =
-      Boolean(settings?.autoDownloadUpdates) &&
-      version !== (settings?.ignoredUpdateVersion ?? null)
+      relation === 'newer' && Boolean(settings?.autoDownloadUpdates) && !ignored
 
+    this.downloadFlow = shouldAutoDownload ? { version, started: false } : null
     this.setState(
       {
         phase: shouldAutoDownload ? 'downloading' : 'available',
         availableVersion: version,
+        downloadedVersion: null,
         releaseNotes,
         releaseUrl,
         progress: shouldAutoDownload
@@ -606,21 +853,29 @@ export class UpdateController {
       true
     )
     if (shouldAutoDownload) {
-      void this.startDownload()
+      this.beginDownload(version)
     }
   }
 
   private handleUpdateNotAvailable(): void {
+    if (this.disposed) return
     if (
+      this.state.phase === 'checking' ||
       this.state.phase === 'downloading' ||
       this.state.phase === 'downloaded' ||
-      this.state.phase === 'installing'
+      this.state.phase === 'installing' ||
+      this.state.phase === 'available' ||
+      this.state.phase === 'error'
     ) {
+      // While a check is in flight its result decides the outcome; a stale
+      // event must not clear a candidate or settle the phase prematurely.
       return
     }
+    this.downloadFlow = null
     this.setState({
       phase: 'not-available',
       availableVersion: null,
+      downloadedVersion: null,
       releaseNotes: null,
       releaseUrl: null,
       progress: null,
@@ -630,6 +885,7 @@ export class UpdateController {
   }
 
   private handleDownloadProgress(info: UpdaterProgressInfo): void {
+    if (this.disposed) return
     if (this.state.phase !== 'downloading') return
     const percentRaw = Number(info?.percent)
     const percent = Number.isFinite(percentRaw) ? Math.min(100, Math.max(0, percentRaw)) : 0
@@ -666,19 +922,30 @@ export class UpdateController {
   }
 
   private handleUpdateDownloaded(info: UpdaterReleaseInfo): void {
-    if (this.state.phase === 'installing') return
+    if (this.disposed || this.state.mode !== 'nsis') return
+    // Only an active download flow for the current valid candidate may finish.
+    // Unsolicited, late or mismatched completion events cannot grant install
+    // eligibility or overwrite the candidate.
+    if (this.state.phase !== 'downloading') return
+    const candidate = this.state.availableVersion
+    if (!candidate) return
+    const relation = classifyUpdateVersion(candidate, this.state.currentVersion)
+    if (!isUsableCandidate(relation)) return
+    if (!this.downloadFlow || !sameVersionIdentity(this.downloadFlow.version, candidate)) return
+    const infoVersion = typeof info?.version === 'string' ? info.version.trim() : ''
+    if (!infoVersion || !sameVersionIdentity(infoVersion, candidate)) return
     if (this.progressTimer) {
       clearTimeout(this.progressTimer)
       this.progressTimer = null
     }
-    const version =
-      (typeof info?.version === 'string' && info.version.trim()) || this.state.availableVersion
+    this.downloadFlow = null
     const progress = this.state.progress
       ? { ...this.state.progress, percent: 100 }
       : { percent: 100, transferred: 0, total: 0, bytesPerSecond: 0 }
     this.setState({
       phase: 'downloaded',
-      availableVersion: version ?? this.state.availableVersion,
+      availableVersion: candidate,
+      downloadedVersion: candidate,
       releaseNotes: info?.releaseNotes
         ? sanitizeReleaseNotes(info.releaseNotes) ?? this.state.releaseNotes
         : this.state.releaseNotes,
@@ -688,9 +955,20 @@ export class UpdateController {
     })
   }
 
-  private async startDownload(): Promise<void> {
+  private beginDownload(version: string): void {
+    if (this.disposed || this.state.phase !== 'downloading') return
+    if (!this.downloadFlow || !sameVersionIdentity(this.downloadFlow.version, version)) {
+      this.downloadFlow = { version, started: false }
+    }
+    if (this.downloadFlow.started) return
+    this.downloadFlow.started = true
+    void this.startDownload(this.downloadFlow)
+  }
+
+  private async startDownload(flow: { version: string; started: boolean }): Promise<void> {
     const updater = this.updater
     if (!updater) {
+      if (this.downloadFlow === flow) this.downloadFlow = null
       this.setState({ phase: 'error', error: this.translate('当前版本不支持自动更新'), progress: null })
       return
     }
@@ -698,6 +976,8 @@ export class UpdateController {
     try {
       await updater.downloadUpdate()
     } catch (err) {
+      if (this.disposed || this.downloadFlow !== flow) return
+      this.downloadFlow = null
       if (this.state.phase === 'downloading') {
         this.setState({
           phase: 'error',
@@ -710,6 +990,7 @@ export class UpdateController {
   }
 
   async downloadUpdate(): Promise<UpdateStateSnapshot> {
+    if (this.disposed) throw this.makeError('当前版本不支持自动下载更新')
     if (
       this.state.phase === 'downloading' ||
       this.state.phase === 'downloaded' ||
@@ -723,18 +1004,24 @@ export class UpdateController {
     if (this.state.phase === 'checking') {
       throw this.makeError('请等待更新检查完成')
     }
-    if (!this.state.availableVersion) {
+    const candidate = this.state.availableVersion
+    if (!candidate) {
+      throw this.makeError('当前没有可下载的更新版本')
+    }
+    if (!isUsableCandidate(classifyUpdateVersion(candidate, this.state.currentVersion))) {
       throw this.makeError('当前没有可下载的更新版本')
     }
     if (!this.updater) {
       throw this.makeError('当前版本不支持自动更新')
     }
+    this.downloadFlow = { version: candidate, started: false }
     this.setState({
       phase: 'downloading',
+      downloadedVersion: null,
       progress: { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 },
       error: null
     })
-    void this.startDownload()
+    this.beginDownload(candidate)
     return this.getState()
   }
 
@@ -760,16 +1047,32 @@ export class UpdateController {
     return base
   }
 
+  /** Version ready to install for the current NSIS session, or null when not eligible. */
+  getInstallCandidateVersion(): string | null {
+    if (this.disposed || this.state.mode !== 'nsis') return null
+    if (this.state.phase !== 'downloaded' && this.state.phase !== 'error') return null
+    const version = this.state.downloadedVersion
+    const available = this.state.availableVersion
+    if (!version || !available || !sameVersionIdentity(version, available)) return null
+    if (!isUsableCandidate(classifyUpdateVersion(version, this.state.currentVersion))) return null
+    return version
+  }
+
   installUpdate(): void {
-    if (this.state.mode !== 'nsis' || this.state.phase !== 'downloaded') {
-      throw this.makeError('只能安装已下载完成的更新')
-    }
     const updater = this.updater
     if (!updater) throw this.makeError('当前版本不支持自动安装更新')
+    if (this.state.phase === 'installing') {
+      throw this.makeError('只能安装已下载完成的更新')
+    }
+    const candidate = this.getInstallCandidateVersion()
+    if (!candidate) {
+      throw this.makeError('只能安装已下载完成的更新')
+    }
     if (this.installFallbackTimer) {
       clearTimeout(this.installFallbackTimer)
       this.installFallbackTimer = null
     }
+    this.downloadFlow = null
     this.setState({ phase: 'installing', error: null })
     try {
       this.deps.setQuitting(true)
@@ -793,7 +1096,7 @@ export class UpdateController {
     }
     const timer = setTimeout(() => {
       this.installFallbackTimer = null
-      if (this.state.phase !== 'installing') return
+      if (this.disposed || this.state.phase !== 'installing') return
       this.deps.setQuitting(false)
       try {
         if (this.deps.getCloseAction() === 'tray') this.deps.ensureTray()
@@ -801,7 +1104,7 @@ export class UpdateController {
         // Restoring the tray is best-effort.
       }
       this.setState({ phase: 'downloaded', error: null })
-    }, INSTALL_FALLBACK_MS)
+    }, this.deps.installFallbackMs ?? INSTALL_FALLBACK_MS)
     unrefTimer(timer)
     this.installFallbackTimer = timer
   }
